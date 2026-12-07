@@ -493,7 +493,7 @@ async function loadBrowse(append) {
     browseRawPage = 1; browseDone = false; g.innerHTML = '';
     /* 看门狗：9 秒还没刷出任何海报，说明当前源在用户网络下太慢，自动换到延迟更低的源（每次运行每个源只换一次） */
     setTimeout(() => {
-      if (myGen !== browseGen || view !== 'home' || !curSrc) return;
+      if (myGen !== browseGen || view !== 'home' || !curSrc || homeMode !== 'browse') return;
       const gNow = $('#browseGrid');
       if (gNow && gNow.querySelector('.poster:not(.skel)')) return;
       if (slowKicked.has(curSrc.api)) return;
