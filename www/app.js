@@ -179,6 +179,62 @@ save();
 let fetchSeq = 0;
 const fetchCbs = {};
 window.__fetchDone = (id, ok, text) => { const cb = fetchCbs[id]; delete fetchCbs[id]; if (cb) ok ? cb.res(text) : cb.rej(new Error(text || '抓取失败')); };
+/* 文件桥回调：安卓的导出/导入/选下载目录都走系统界面（异步），结果经 __fileDone 回传 */
+let fileSeq = 0;
+const fileCbs = {};
+window.__fileDone = (id, jsonStr) => { const cb = fileCbs[id]; delete fileCbs[id]; if (cb) { try { cb(JSON.parse(jsonStr)); } catch (e) { cb(null); } } };
+function bridgeFileCall(method, arg) {
+  return new Promise(res => {
+    const id = ++fileSeq; fileCbs[id] = res;
+    try { AndroidBridge[method](arg, id); } catch (e) { delete fileCbs[id]; res(null); return; }
+    setTimeout(() => { if (fileCbs[id]) { delete fileCbs[id]; res(null); } }, 300000);
+  });
+}
+/* 通用文本弹窗（iOS 等无原生文件桥时的导出兜底：复制全文自己存成文件） */
+function showTextModal(title, text) {
+  const old = $('#txtModal'); if (old) old.remove();
+  const m = el('div'); m.id = 'txtModal';
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:90;display:flex;align-items:center;justify-content:center;padding:18px;box-sizing:border-box';
+  const card = el('div'); card.style.cssText = 'background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;box-sizing:border-box';
+  card.appendChild(el('div', '', '<b>' + esc(title) + '</b>'));
+  const ta = document.createElement('textarea'); ta.value = text; ta.readOnly = true;
+  ta.style.cssText = 'width:100%;min-height:180px;flex:1;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;box-sizing:border-box';
+  card.appendChild(ta);
+  const close = el('button', '', '关闭'); close.onclick = () => m.remove();
+  card.appendChild(close);
+  m.appendChild(card); m.onclick = e => { if (e.target === m) m.remove(); };
+  document.body.appendChild(m);
+  ta.focus(); ta.select();
+}
+/* 导入兜底弹窗（选文件或粘贴备份文本） */
+function showImportFallback(onText) {
+  const old = $('#txtModal'); if (old) old.remove();
+  const m = el('div'); m.id = 'txtModal';
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:90;display:flex;align-items:center;justify-content:center;padding:18px;box-sizing:border-box';
+  const card = el('div'); card.style.cssText = 'background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;width:100%;max-width:520px;max-height:84vh;display:flex;flex-direction:column;gap:10px;box-sizing:border-box';
+  card.appendChild(el('div', '', '<b>导入数据文件</b>'));
+  const fi = document.createElement('input'); fi.type = 'file'; fi.accept = '.json,application/json'; fi.id = 'impFile';
+  fi.style.cssText = 'color:var(--txt);font-size:14px';
+  fi.onchange = () => {
+    const f = fi.files && fi.files[0]; if (!f) return;
+    const rd = new FileReader();
+    rd.onload = () => { m.remove(); onText(String(rd.result || '')); };
+    rd.onerror = () => toast('读取文件失败');
+    rd.readAsText(f);
+  };
+  card.appendChild(fi);
+  card.appendChild(el('div', '', '<div style="color:var(--mut);font-size:12.5px">或把备份内容粘贴到下面：</div>'));
+  const ta = document.createElement('textarea'); ta.id = 'impText'; ta.placeholder = '粘贴备份 JSON 全文';
+  ta.style.cssText = 'width:100%;min-height:120px;flex:1;background:var(--bg);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;box-sizing:border-box';
+  card.appendChild(ta);
+  const row = el('div'); row.style.cssText = 'display:flex;gap:8px';
+  const cancel = el('button', 'ghost', '取消'); cancel.style.flex = '1'; cancel.onclick = () => m.remove();
+  const ok = el('button', '', '导入粘贴的内容'); ok.id = 'impGo'; ok.style.flex = '1';
+  ok.onclick = () => { const v = ta.value.trim(); if (!v) { toast('先选文件或粘贴备份内容'); return; } m.remove(); onText(v); };
+  row.appendChild(cancel); row.appendChild(ok); card.appendChild(row);
+  m.appendChild(card); m.onclick = e => { if (e.target === m) m.remove(); };
+  document.body.appendChild(m);
+}
 function fetchText(url) {
   if (window.AndroidBridge && AndroidBridge.fetchText) {
     return new Promise((res, rej) => { const id = ++fetchSeq; fetchCbs[id] = { res, rej }; AndroidBridge.fetchText(url, id); setTimeout(() => { if (fetchCbs[id]) { delete fetchCbs[id]; rej(new Error('超时')); } }, 30000); });
@@ -546,7 +602,7 @@ async function fetchClasses(api, tries) {
 function renderSrcChips() {
   const w = $('#srcChips'); w.innerHTML = '';
   if (curSrc && !liveSources().includes(curSrc)) { curSrc = rankSources(liveSources())[0] || null; classes = []; curCat = ''; }
-  for (const s of rankSources(liveSources())) {
+  for (const s of [...liveSources()].sort(bySpeed)) {
     const c = el('div', 'chip' + (curSrc && s.api === curSrc.api ? ' on' : ''), esc(s.name));
     c.onclick = () => { curSrc = s; curCat = ''; classes = []; renderSrcChips(); renderCatChips(); renderHome(); loadClasses(); };
     w.appendChild(c);
@@ -993,6 +1049,29 @@ function renderOffline() {
         else if (res && res.err) toast('改位置失败：' + res.err);
       };
     }).catch(() => {});
+  }
+  /* 下载保存位置（安卓版：可选手机里的任意文件夹，改位置时旧缓存自动搬过去） */
+  if (!(window.AndroidBridge && AndroidBridge.getDlDir) && window.AndroidBridge && AndroidBridge.getDlDirLabel) {
+    const dirRow = el('div'); w.appendChild(dirRow);
+    const row = el('div'); row.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 2px';
+    row.appendChild(el('span', '', '<span style="color:var(--mut);font-size:12.5px">下载保存位置：' + esc(AndroidBridge.getDlDirLabel()) + '</span>'));
+    const b = el('button', 'ghost', '修改位置'); b.id = 'mDirBtn'; b.style.padding = '6px 14px';
+    b.onclick = async () => {
+      const r = await bridgeFileCall('pickDlDirAsync', '');
+      if (r && r.ok) { toast('保存位置已改' + (r.moved ? `，${r.moved} 个缓存已一起搬过去` : '')); renderOffline(); }
+      else if (r && r.err) toast('改位置失败：' + r.err);
+    };
+    row.appendChild(b);
+    if (AndroidBridge.hasCustomDlDir && AndroidBridge.hasCustomDlDir()) {
+      const rst = el('button', 'ghost', '恢复默认'); rst.id = 'mDirReset'; rst.style.padding = '6px 14px';
+      rst.onclick = async () => {
+        const r = await bridgeFileCall('resetDlDirAsync', '');
+        if (r && r.ok) { toast('已恢复默认位置' + (r.moved ? `，${r.moved} 个缓存已搬回` : '')); renderOffline(); }
+        else if (r && r.err) toast('恢复失败：' + r.err);
+      };
+      row.appendChild(rst);
+    }
+    dirRow.appendChild(row);
   }
   if (!list.length) { w.appendChild(el('div', 'empty', '还没有缓存的视频。打开任意一部片子的详情页，点「⬇ 缓存」选集下载。')); return; }
   /* 文件夹筛选（和收藏分类一个逻辑：自建命名、计数、删文件夹不删文件） */
@@ -1858,29 +1937,51 @@ function renderSrcMgr() {
     hb.onclick = () => showHelp(false);
     w.appendChild(hb); }
   /* 数据备份（导出/导入一个文件，换设备、重装、电脑手机互通都靠它） */
-  if (window.AndroidBridge && AndroidBridge.exportData) {
+  {
     const bk = el('div'); bk.style.cssText = 'display:flex;gap:8px;margin:8px 0 0';
     const exp = el('button', 'ghost', '💾 导出数据文件（备份/同步）'); exp.id = 'expBtn'; exp.style.flex = '1';
-    exp.onclick = async () => {
-      const r = await AndroidBridge.exportData(JSON.stringify(buildExport(), null, 2));
-      toast(r && r.ok ? '已导出：' + r.path : '已取消导出');
-    };
     const imp = el('button', 'ghost', '📥 导入数据文件'); imp.id = 'impBtn'; imp.style.flex = '1';
-    imp.onclick = async () => {
-      const r = await AndroidBridge.importData();
-      if (r && r.ok) {
+    const doImportText = text => {
+      try {
+        const n = applyImport(JSON.parse(text));
+        DB.bcache = {};
+        const best = rankSources(liveSources())[0];
+        if (best) { curSrc = best; classes = []; curCat = ''; curSub = '__all'; }
+        save(); renderSrcMgr(); renderSrcChips(); renderCatChips(); if (curSrc) loadClasses();
+        toast(`导入完成：新增源 ${n.src} · 收藏 ${n.fav} · 历史 ${n.hist} · 下载记录 ${n.dl}`);
+      } catch (e) { toast('导入失败：' + e.message); }
+    };
+    exp.onclick = async () => {
+      const txt = JSON.stringify(buildExport(), null, 2);
+      if (window.__DESKTOP__ && window.AndroidBridge && AndroidBridge.exportData) {
+        const r = await AndroidBridge.exportData(txt);
+        toast(r && r.ok ? '已导出：' + r.path : '已取消导出');
+      } else if (window.AndroidBridge && AndroidBridge.exportDataAsync) {
+        const r = await bridgeFileCall('exportDataAsync', txt);
+        toast(r && r.ok ? '已导出到你选定的位置' : (r && r.err ? '导出失败：' + r.err : '已取消导出'));
+      } else {
+        let shared = false;
         try {
-          const n = applyImport(JSON.parse(r.text));
-          DB.bcache = {};
-          const best = rankSources(liveSources())[0];
-          if (best) { curSrc = best; classes = []; curCat = ''; curSub = '__all'; }
-          save(); renderSrcMgr(); renderSrcChips(); renderCatChips(); if (curSrc) loadClasses();
-          toast(`导入完成：新增源 ${n.src} · 收藏 ${n.fav} · 历史 ${n.hist} · 下载记录 ${n.dl}`);
-        } catch (e) { toast('导入失败：' + e.message); }
-      } else if (r && r.err) toast('导入失败：' + r.err);
+          const f = new File([txt], '影库备份.json', { type: 'application/json' });
+          if (navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f] }); shared = true; }
+        } catch (e) {}
+        if (shared) toast('已调起分享（选「存储到文件」即可存好）');
+        else showTextModal('导出数据：全选复制下面内容，保存成 影库备份.json', txt);
+      }
+    };
+    imp.onclick = async () => {
+      if (window.__DESKTOP__ && window.AndroidBridge && AndroidBridge.importData) {
+        const r = await AndroidBridge.importData();
+        if (r && r.ok) doImportText(r.text);
+        else if (r && r.err) toast('导入失败：' + r.err);
+      } else if (window.AndroidBridge && AndroidBridge.importDataAsync) {
+        const r = await bridgeFileCall('importDataAsync', '');
+        if (r && r.ok) doImportText(r.text);
+        else if (r && r.err) toast('导入失败：' + r.err);
+      } else showImportFallback(doImportText);
     };
     bk.appendChild(exp); bk.appendChild(imp); w.appendChild(bk);
-    w.appendChild(el('div', '', '<div style="color:var(--mut);font-size:12.5px;line-height:1.6;margin-top:6px">数据只存本机，软件删了记录就没了。导出一个备份文件存好，换电脑/重装后导入这个文件，源、收藏、历史、设置、下载清单一键恢复；手机版导出的文件也能导入这里。</div>'));
+    w.appendChild(el('div', '', '<div style="color:var(--mut);font-size:12.5px;line-height:1.6;margin-top:6px">数据只存本机，软件删了记录就没了。导出一个备份文件存好，换设备/重装后导入这个文件，源、收藏、历史、设置、下载清单一键恢复；电脑、安卓、iOS 三端的备份文件互相通用。</div>'));
   }
   const opt = el('button', '', '🚀 一键优化（测速 + 最快排最前）'); opt.id = 'optBtn'; opt.style.cssText = 'width:100%;margin:8px 0 0';
   opt.onclick = async () => {
