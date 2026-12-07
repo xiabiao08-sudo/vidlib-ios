@@ -440,13 +440,55 @@ function showQuickInfo(o) {
   } else favBtn.style.display = 'none';
   if (o.fetchIntro) o.fetchIntro().then(txt => { const n = $('#qIntro'); if (n && txt) n.textContent = txt; }).catch(() => {});
 }
+/* 海报加载器：可见优先 + 并发池 + 卡住重试。
+   图片站普遍首字节慢（实测龙马图站单张 1.3 秒、并发一多更慢），浏览器默认懒加载
+   不分轻重缓急；这里只给滚到视口附近的卡片发请求、按先见先得排队，卡住 8 秒换新请求重试一次 */
+const _plQueue = [];
+let _plActive = 0;
+const PL_CONC = window.__DESKTOP__ ? 8 : 6;
+function _plPump() {
+  while (_plActive < PL_CONC && _plQueue.length) {
+    const img = _plQueue.shift();
+    if (!img.isConnected || !img.dataset.lz) continue;
+    _plActive++;
+    _plLoad(img, 1).then(() => { _plActive--; _plPump(); });
+  }
+}
+function _plLoad(img, attempt) {
+  return new Promise(res => {
+    const url = img.dataset.lz;
+    if (!url) return res();
+    const probe = new Image();
+    let done = false;
+    const fin = ok => {
+      if (done) return; done = true; clearTimeout(tm);
+      if (ok) { img.src = url; img.removeAttribute('data-lz'); return res(); }
+      if (attempt < 2) { setTimeout(() => _plLoad(img, attempt + 1).then(res), 800); return; }
+      img.src = PLACEHOLDER; img.removeAttribute('data-lz'); res();
+    };
+    const tm = setTimeout(() => fin(false), 8000);
+    probe.onload = () => fin(true);
+    probe.onerror = () => fin(false);
+    probe.src = url;
+  });
+}
+const _plObs = ('IntersectionObserver' in window) ? new IntersectionObserver(es => {
+  for (const e of es) if (e.isIntersecting) { _plObs.unobserve(e.target); _plQueue.push(e.target); }
+  _plPump();
+}, { rootMargin: '250px' }) : null;
+function watchPoster(img) {
+  if (!img || !img.dataset || !img.dataset.lz) return;
+  if (_plObs) _plObs.observe(img); else { _plQueue.push(img); _plPump(); }
+}
+
 function posterCard(item, api) {
   const c = el('div', 'poster');
   const score = parseFloat(item.vod_douban_score || item.vod_score || 0);
   const badge = score > 0 ? `<span class="badge">★ ${score.toFixed(1)}</span>` : '';
   const enBadge = /英语/.test(item.vod_lang || '') ? '<span class="badge en">英语</span>' : '';
   const rm = [item.vod_remarks, item.vod_year].filter(Boolean).join(' · ') || item.type_name || '';
-  c.innerHTML = `<img loading="lazy" alt="${esc(item.vod_name)}" src="${esc(item.vod_pic || '')}" onerror="this.src='${PLACEHOLDER}'">${badge}${enBadge}<div class="nm">${esc(item.vod_name)}</div><div class="rm">${esc(rm)}</div>`;
+  c.innerHTML = `<img data-lz="${esc(item.vod_pic || '')}" src="${PLACEHOLDER}" alt="${esc(item.vod_name)}">${badge}${enBadge}<div class="nm">${esc(item.vod_name)}</div><div class="rm">${esc(rm)}</div>`;
+  watchPoster(c.querySelector('img'));
   c.onclick = () => { if (lpSuppressed()) return; openDetail(api, item.vod_id); };
   c.addEventListener('touchstart', () => { if (api !== 'cctv' && api !== 'eng' && api !== 'offline') getDetail(api, item.vod_id).catch(() => {}); }, { passive: true });
   /* 桌面端：鼠标在海报上停留 300ms 就预取详情+首集（学流媒体站的悬停预取），真点开时接近秒开 */
@@ -1907,6 +1949,8 @@ async function testAllSpeeds(onDone) {
     const worker = async () => {
       while (queue.length) {
         const s = queue.shift();
+        /* 播放和搜索优先：测速探针给它们让带宽，避免海报/视频被抢网速（最多让 10 分钟） */
+        for (let waited = 0; (playCtx || homeMode === 'search') && waited < 600; waited++) await new Promise(r => setTimeout(r, 1000));
         try { DB.speed[s.api] = await probe(s, timeoutMs); }
         catch (e) { delete DB.speed[s.api]; failed.push(s); }   /* 测不通就不写，徽章留空，源照常展示 */
         if (countDone) { done++; save(); updBtn(); }
@@ -2604,7 +2648,8 @@ setTimeout(async () => {
       }
     }
   }
-  if (!speedTesting) {
+  /* 全量测速延后 25 秒：先把首屏海报加载完，别和图片抢带宽 */
+  setTimeout(() => { if (!speedTesting) {
     testAllSpeeds(() => {
       renderSrcChips();
       if (view === 'src') renderSrcMgr();
@@ -2614,5 +2659,5 @@ setTimeout(async () => {
       if (best && (!curSrc || curSrc.api !== best.api)) { curSrc = best; classes = []; curCat = ''; renderSrcChips(); loadClasses().then(renderCatChips); }
       renderHome();
     });
-  }
+  } }, 25000);
 }, 500);
