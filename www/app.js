@@ -263,6 +263,39 @@ async function apiSearch(api, params) {
 /* ---------------- 状态 ---------------- */
 let view = 'home';
 let homeMode = 'browse'; /* browse=首页浏览 / search=正在看搜索结果 */
+
+/* 标签行滑动（源条/分类/筛选行）：手机靠触摸滑；电脑补上滚轮横滚 + 按住拖动，
+   否则鼠标用户会觉得“滑不动、换不了其他源”（2026-12-07 Mane 反馈） */
+(function () {
+  document.addEventListener('wheel', e => {
+    const row = e.target && e.target.closest ? e.target.closest('.chips') : null;
+    if (!row || row.scrollWidth <= row.clientWidth) return;
+    const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (!d) return;
+    const before = row.scrollLeft;
+    row.scrollLeft += d;
+    if (row.scrollLeft !== before) e.preventDefault();
+  }, { passive: false });
+  let drag = null, dragMoved = false;
+  document.addEventListener('pointerdown', e => {
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    const row = e.target && e.target.closest ? e.target.closest('.chips') : null;
+    if (!row || row.scrollWidth <= row.clientWidth) return;
+    drag = { row, x: e.clientX, sl: row.scrollLeft };
+    dragMoved = false;
+  });
+  document.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    if (Math.abs(dx) > 5) dragMoved = true;
+    if (dragMoved) drag.row.scrollLeft = drag.sl - dx;
+  });
+  document.addEventListener('pointerup', () => { drag = null; });
+  /* 拖完松手会顺带触发一次 click：拖动过就把这次 click 吞掉，避免误换源 */
+  document.addEventListener('click', e => {
+    if (dragMoved) { e.stopPropagation(); e.preventDefault(); dragMoved = false; }
+  }, true);
+})();
 /* 按当前延迟排序：测得通的从低到高在前，没测到的排最后（同为没测到保持原顺序） */
 const bySpeed = (a, b) => {
   const v = s => { const x = DB.speed[s.api]; return x == null ? 5000 : x; };
@@ -675,8 +708,8 @@ async function doSearch() {
   const kw = $('#kw').value.trim();
   if (!kw) return;
   const seq = ++searchSeq;
-  homeMode = 'search';
   showView('home');
+  homeMode = 'search'; /* 必须在 showView 之后：showView('home') 会调 renderHome 把模式重置为 browse */
   const w = $('#view-home'); w.innerHTML = '';
   w.appendChild(el('div', 'sect', '搜索「' + esc(kw) + '」'));
   const all = [...liveSources()].sort(bySpeed); /* 延迟低的源先搜、结果先出 */
@@ -2547,7 +2580,30 @@ if (FRESH_INSTALL && !DB.welcomed) { DB.vpnTip = 1; save(); showWelcome(); }
 else if (!DB.vpnTip) showVpnTip();
 /* 开机自动测速：从没测过、或测速数据超过 24 小时 → 后台按当前网络全量测一遍延迟，
    最快的源排到最前（换了网络环境也能跟上）；测不通的源不标数字、照常展示 */
-setTimeout(() => {
+setTimeout(async () => {
+  /* 快速预检：12 路并发先摸清大部分源的延迟（单个 5 秒封顶），立刻把首页切到实测最快的源，
+     不让用户等全量测速跑完——第一次打开就要秒进最快的源 */
+  if (!speedTesting) {
+    const quick = [...liveSources()];
+    let qi = 0;
+    const qw = async () => {
+      while (qi < quick.length) {
+        const s = quick[qi++];
+        if (DB.speed[s.api] != null) continue;
+        const t0 = performance.now();
+        try { await withTimeout(apiGet(s.api, { ac: 'list', pg: 1 }), 5000); DB.speed[s.api] = Math.round(performance.now() - t0); }
+        catch (e) { /* 没测通的留给全量测速再试 */ }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(12, quick.length) }, qw));
+    save(); renderSrcChips();
+    if (!detailCtx && homeMode === 'browse' && view === 'home') {
+      const best = [...liveSources()].sort(bySpeed)[0];
+      if (best && DB.speed[best.api] != null && (!curSrc || curSrc.api !== best.api)) {
+        curSrc = best; classes = []; curCat = ''; renderSrcChips(); loadClasses().then(renderCatChips); renderHome();
+      }
+    }
+  }
   if (!speedTesting) {
     testAllSpeeds(() => {
       renderSrcChips();
@@ -2559,4 +2615,4 @@ setTimeout(() => {
       renderHome();
     });
   }
-}, 1800);
+}, 500);
