@@ -89,10 +89,6 @@ const mgrSources = () => {
   const core = DB.sources.filter(s => s.core && !s.adult);
   return core.length ? core : DB.sources.filter(s => !s.adult);
 };
-const bySpeed = (a, b) => {
-  const v = s => { const x = DB.speed[s.api]; return x == null ? 5000 : x; };
-  return v(a) - v(b);
-};
 /* ---- 源健康评分：接口延迟 + 实测播放带宽 + 卡顿率，决定默认源与展示顺序 ---- */
 if (!DB.srcStat) DB.srcStat = {};
 if (!Array.isArray(DB.downloads)) DB.downloads = [];
@@ -244,7 +240,7 @@ function fetchText(url) {
 const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 async function apiGet(api, params) {
   const qs = Object.entries(params).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
-  const txt = await fetchText(api + (api.includes('?') ? '&' : '?') + qs);
+  const txt = await withTimeout(fetchText(api + (api.includes('?') ? '&' : '?') + qs), 12000);
   const d = JSON.parse(txt);
   if (!d || d.code !== 1) throw new Error('接口返回异常');
   return d;
@@ -266,7 +262,13 @@ async function apiSearch(api, params) {
 
 /* ---------------- 状态 ---------------- */
 let view = 'home';
-let curSrc = rankSources(liveSources())[0] || DB.sources.find(s => s.enabled) || DB.sources[0];
+let homeMode = 'browse'; /* browse=首页浏览 / search=正在看搜索结果 */
+/* 按当前延迟排序：测得通的从低到高在前，没测到的排最后（同为没测到保持原顺序） */
+const bySpeed = (a, b) => {
+  const v = s => { const x = DB.speed[s.api]; return x == null ? 5000 : x; };
+  return v(a) - v(b);
+};
+let curSrc = [...liveSources()].sort(bySpeed)[0] || DB.sources.find(s => s.enabled) || DB.sources[0];
 let curCat = '';       // '' = 全部（最新）
 let curSub = '__all';  // 大类下的子分类：'__all' = 合并全部子分类
 /* 苹果CMS 的大类（电影/连续剧/综艺/动漫）本身查不到数据——2026-12-07 实测 360TV、非凡：
@@ -287,6 +289,8 @@ let classes = [];
 let detailCtx = null;  // {api, vod, lines:[{from, eps:[{name,url}]}], lineIdx}
 const F = { sort: 'time', area: '', genre: '', year: '' };
 let browseRawPage = 1, browseDone = false;
+let browseGen = 0;
+const slowKicked = new Set(); /* 本次运行里已被判定太慢、自动换走过的源 */
 let aggState = null;   // 大类合并浏览状态：{ids, pages, done, buffer}
 const AREA_LIST = ['全部', '中国大陆', '香港', '台湾', '美国', '日本', '韩国', '英国', '其他'];
 const GENRE_LIST = ['全部', '喜剧', '动作', '爱情', '科幻', '悬疑', '剧情', '恐怖', '惊悚', '犯罪', '战争', '古装', '武侠', '冒险', '动画', '家庭', '青春'];
@@ -455,6 +459,7 @@ function posterCard(item, api) {
   return c;
 }
 function renderHome() {
+  homeMode = 'browse';
   const w = $('#view-home'); w.innerHTML = '';
   if (DB.hist.length) {
     const h = el('div', 'sect', '继续观看 <span class="more">在「历史」页管理</span>'); w.appendChild(h);
@@ -483,8 +488,23 @@ async function loadBrowse(append) {
   const cacheKey = curSrc ? curSrc.api + '|' + (curCat || '') + (curCat && kids0.length ? '|' + effSub() : '') : '';
   const cacheable = !append && !F.area && !F.genre && !F.year && F.sort === 'time';
   let preRendered = false;
+  const myGen = ++browseGen;
   if (!append) {
     browseRawPage = 1; browseDone = false; g.innerHTML = '';
+    /* 看门狗：9 秒还没刷出任何海报，说明当前源在用户网络下太慢，自动换到延迟更低的源（每次运行每个源只换一次） */
+    setTimeout(() => {
+      if (myGen !== browseGen || view !== 'home' || !curSrc) return;
+      const gNow = $('#browseGrid');
+      if (gNow && gNow.querySelector('.poster:not(.skel)')) return;
+      if (slowKicked.has(curSrc.api)) return;
+      const alt = [...liveSources()].filter(x => x.api !== curSrc.api && DB.speed[x.api] != null).sort(bySpeed)[0];
+      if (!alt) return;
+      slowKicked.add(curSrc.api);
+      const oldName = curSrc.name;
+      curSrc = alt; classes = []; curCat = ''; curSub = '__all';
+      save(); renderSrcChips(); renderCatChips(); renderHome(); loadClasses();
+      toast(`「${oldName}」加载太慢，已自动换到更快的「${alt.name}」`);
+    }, 9000);
     if (cacheable && DB.bcache && DB.bcache[cacheKey] && DB.bcache[cacheKey].list.length) {
       for (const it of DB.bcache[cacheKey].list) g.appendChild(posterCard(it, curSrc.api));
       preRendered = true;
@@ -570,7 +590,7 @@ async function loadClasses(retry) {
     return;
   }
   clsLoading = true; renderCatChips();
-  await fetchClasses(api, 3);
+  await fetchClasses(api, 2);
   if (curSrc && curSrc.api === api) clsLoading = false;
   renderCatChips();
 }
@@ -601,7 +621,7 @@ async function fetchClasses(api, tries) {
 }
 function renderSrcChips() {
   const w = $('#srcChips'); w.innerHTML = '';
-  if (curSrc && !liveSources().includes(curSrc)) { curSrc = rankSources(liveSources())[0] || null; classes = []; curCat = ''; }
+  if (curSrc && !liveSources().includes(curSrc)) { curSrc = [...liveSources()].sort(bySpeed)[0] || null; classes = []; curCat = ''; }
   for (const s of [...liveSources()].sort(bySpeed)) {
     const c = el('div', 'chip' + (curSrc && s.api === curSrc.api ? ' on' : ''), esc(s.name));
     c.onclick = () => { curSrc = s; curCat = ''; classes = []; renderSrcChips(); renderCatChips(); renderHome(); loadClasses(); };
@@ -655,11 +675,11 @@ async function doSearch() {
   const kw = $('#kw').value.trim();
   if (!kw) return;
   const seq = ++searchSeq;
+  homeMode = 'search';
   showView('home');
   const w = $('#view-home'); w.innerHTML = '';
   w.appendChild(el('div', 'sect', '搜索「' + esc(kw) + '」'));
-  const all = rankSources(liveSources());
-  const phase1 = all.slice(0, 12), phase2 = all.slice(12);
+  const all = [...liveSources()].sort(bySpeed); /* 延迟低的源先搜、结果先出 */
   const prog = el('div', 'empty', '搜索中…'); w.appendChild(prog);
   let done = 0, total = 0, slow = 0;
   const upd = () => { prog.textContent = `已搜 ${done}/${all.length} 个源 · 找到 ${total} 条` + (slow ? ` · ${slow} 个超时跳过` : '') + (done < all.length ? ' · 搜索中…' : ''); };
@@ -680,9 +700,10 @@ async function doSearch() {
     } catch (e) { done++; slow++; }
     if (seq === searchSeq) upd();
   };
-  await Promise.allSettled(phase1.map(runOne));
-  if (seq !== searchSeq) return;
-  if (phase2.length) { prog.textContent = `主力源已搜完（${total} 条），继续搜其余 ${phase2.length} 个源…`; await Promise.allSettled(phase2.map(runOne)); }
+  /* 16 路并发连续搜完所有源：哪个源先回就先出结果，不分两批互相等待 */
+  let nextIdx = 0;
+  const worker = async () => { while (nextIdx < all.length) { const s = all[nextIdx++]; await runOne(s); } };
+  await Promise.allSettled(Array.from({ length: Math.min(16, all.length) }, worker));
   if (seq !== searchSeq) return;
   prog.textContent = total ? `搜索完成 · 共 ${total} 条` + (slow ? `（${slow} 个源超时跳过）` : '') : '所有源都没有找到。换个关键词，或确认网络/VPN 状态后重试';
 }
@@ -1945,7 +1966,7 @@ function renderSrcMgr() {
       try {
         const n = applyImport(JSON.parse(text));
         DB.bcache = {};
-        const best = rankSources(liveSources())[0];
+        const best = [...liveSources()].sort(bySpeed)[0];
         if (best) { curSrc = best; classes = []; curCat = ''; curSub = '__all'; }
         save(); renderSrcMgr(); renderSrcChips(); renderCatChips(); if (curSrc) loadClasses();
         toast(`导入完成：新增源 ${n.src} · 收藏 ${n.fav} · 历史 ${n.hist} · 下载记录 ${n.dl}`);
@@ -1989,7 +2010,7 @@ function renderSrcMgr() {
     opt.disabled = true;
     await testAllSpeeds();
     DB.bcache = {};
-    const best = rankSources(liveSources())[0];
+    const best = [...liveSources()].sort(bySpeed)[0];
     if (best) { curSrc = best; classes = []; curCat = ''; curSub = '__all'; }
     DB.optTs = Date.now(); save();
     renderSrcMgr(); renderSrcChips(); renderHome(); if (curSrc) loadClasses();
@@ -2008,7 +2029,7 @@ function renderSrcMgr() {
   w.appendChild(spd);
   if (DB.optTs) {
     const live = DB.sources.filter(s => DB.speed[s.api] > 0).length;
-    const best = rankSources(liveSources())[0];
+    const best = [...liveSources()].sort(bySpeed)[0];
     w.appendChild(el('div', '', `<div id="optInfo" style="color:var(--mut);font-size:12.5px;margin:2px 0 10px">上次优化：${new Date(DB.optTs).toLocaleString()} · ${live} 个源有延迟记录${best ? ` · 当前最快：${esc(best.name)}` : ''}</div>`));
   }
   for (const s of [...DB.sources].sort(bySpeed)) {
@@ -2028,7 +2049,7 @@ function renderSrcMgr() {
     tgl.title = s.enabled ? '点击停用这个源' : '点击重新启用这个源';
     tgl.onclick = () => {
       s.enabled = !s.enabled;
-      if (!s.enabled && curSrc === s) { curSrc = rankSources(liveSources())[0] || null; classes = []; curCat = ''; }
+      if (!s.enabled && curSrc === s) { curSrc = [...liveSources()].sort(bySpeed)[0] || null; classes = []; curCat = ''; }
       save(); renderSrcMgr(); renderSrcChips(); renderHome();
       toast(s.enabled ? '已启用：' + s.name : '已停用：' + s.name + '（还在列表里，随时能再启用）');
     };
@@ -2527,15 +2548,15 @@ else if (!DB.vpnTip) showVpnTip();
 /* 开机自动测速：从没测过、或测速数据超过 24 小时 → 后台按当前网络全量测一遍延迟，
    最快的源排到最前（换了网络环境也能跟上）；测不通的源不标数字、照常展示 */
 setTimeout(() => {
-  if (Date.now() - (DB.speedTs || 0) > 24 * 3600 * 1000) {
+  if (!speedTesting) {
     testAllSpeeds(() => {
-      if (!detailCtx) {
-        const best = rankSources(liveSources())[0];
-        if (best && (!curSrc || curSrc.api !== best.api)) { curSrc = best; classes = []; curCat = ''; loadClasses().then(renderCatChips); }
-      }
       renderSrcChips();
-      if (view === 'home') renderHome();
       if (view === 'src') renderSrcMgr();
+      /* 用户正在看搜索结果或详情时，只更新延迟数据和排序，不抢界面、不换源 */
+      if (detailCtx || homeMode !== 'browse' || view !== 'home') return;
+      const best = [...liveSources()].sort(bySpeed)[0];
+      if (best && (!curSrc || curSrc.api !== best.api)) { curSrc = best; classes = []; curCat = ''; renderSrcChips(); loadClasses().then(renderCatChips); }
+      renderHome();
     });
   }
 }, 1800);
