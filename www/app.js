@@ -108,6 +108,8 @@ function srcScore(api) {
 const rankSources = list => [...list].sort((a, b) => (srcScore(b.api) - srcScore(a.api)) || bySpeed(a, b));
 const isLockedItem = api => { const s = DB.sources.find(x => x.api === api); return !!s && !(s.core && !s.adult); };
 const favVisible = f => unlocked || !(f.lk !== undefined ? f.lk : isLockedItem(f.api));
+/* 分类里只要有一条锁定收藏，关锁时整类隐藏：标签名本身也不许露出来（2026-12-07 Mane 截图反馈） */
+const favCatHidden = c => !unlocked && DB.favs.some(f => f.cat === c && !favVisible(f));
 const apiVisible = api => {
   if (api === 'cctv') return true;
   const s = DB.sources.find(x => x.api === api);
@@ -481,7 +483,7 @@ function watchPoster(img) {
   if (_plObs) _plObs.observe(img); else { _plQueue.push(img); _plPump(); }
 }
 
-function posterCard(item, api) {
+function posterCard(item, api, opts) {
   const c = el('div', 'poster');
   const score = parseFloat(item.vod_douban_score || item.vod_score || 0);
   const badge = score > 0 ? `<span class="badge">★ ${score.toFixed(1)}</span>` : '';
@@ -497,7 +499,7 @@ function posterCard(item, api) {
     c.addEventListener('mouseenter', () => { hv = setTimeout(() => { if (api !== 'cctv' && api !== 'eng' && api !== 'offline') getDetail(api, item.vod_id).then(d => prefetchFirst(d.lines)).catch(() => {}); }, 300); });
     c.addEventListener('mouseleave', () => { if (hv) clearTimeout(hv); });
   }
-  attachLongPress(c, () => {
+  if (!(opts && opts.noLP)) attachLongPress(c, () => {
     let fullVod = null, fullLines = null;
     const chips = [
       score > 0 ? `<span class="mchip score">★ 豆瓣 ${score.toFixed(1)}</span>` : '',
@@ -514,7 +516,7 @@ function posterCard(item, api) {
       onDetail: () => { closeQuickInfo(); openDetail(api, item.vod_id); },
       onPlay: () => {
         closeQuickInfo();
-        if (fullLines && fullLines.length) { detailCtx = { api, vod: fullVod, lines: fullLines, lineIdx: 0, epRange: 0, epRev: false }; renderDetail(); playEpisode(0, 0); }
+        if (fullLines && fullLines.length) { detailCtx = { api, vod: fullVod, lines: fullLines, lineIdx: pickDirectLine(fullLines), epRange: 0, epRev: false }; renderDetail(); playEpisode(detailCtx.lineIdx, 0); }
         else openDetail(api, item.vod_id, true);
       },
       fetchIntro: item.vod_content ? null : async () => {
@@ -852,10 +854,10 @@ async function openDetail(api, vodId, autoplay) {
   toast('加载详情…');
   try {
     const { vod, lines } = await getDetail(api, vodId);
-    detailCtx = { api, vod, lines, lineIdx: 0, epRange: 0, epRev: false };
+    detailCtx = { api, vod, lines, lineIdx: pickDirectLine(lines), epRange: 0, epRev: false };
     prefetchFirst(lines);
     renderDetail();
-    if (autoplay && lines.length) playEpisode(0, 0);
+    if (autoplay && lines.length) playEpisode(detailCtx.lineIdx, 0);
   } catch (e) { toast('详情加载失败：' + e.message); }
 }
 function isFav(key) { return DB.favs.some(f => f.key === key); }
@@ -885,7 +887,7 @@ function renderDCat(key) {
   const chips = el('div', 'chips');
   const mk = (name, val) => { const c = el('div', 'chip' + ((f.cat || '') === val ? ' on' : ''), name); c.onclick = () => { f.cat = val; save(); renderDCat(key); toast(val ? '已归入「' + val + '」' : '已移到未分类'); }; chips.appendChild(c); };
   mk('未分类', '');
-  for (const c of DB.favCats) mk(c, c);
+  for (const c of DB.favCats) if (!favCatHidden(c)) mk(c, c);
   const add = el('div', 'chip', '＋ 新建');
   add.onclick = () => askNewCat(name => { if (!DB.favCats.includes(name)) DB.favCats.push(name); f.cat = name; save(); renderDCat(key); });
   chips.appendChild(add);
@@ -1855,17 +1857,70 @@ function renderSub(vid) {
 /* ---------------- 收藏 / 历史 ---------------- */
 let favCatFilter = '__all';
 let dlFolderFilter = '__all';
+/* 收藏拖拽归类：长按卡片（约 0.45 秒）进入拖动，拖到上方分类标签上松手即归类。
+   收藏页因此不用长按信息窗（详情页里信息更全）；拖动时全局拦截触摸滚动防页面跟着跑 */
+let _favDragging = false;
+document.addEventListener('touchmove', e => { if (_favDragging) e.preventDefault(); }, { passive: false });
+function attachFavDrag(card, f) {
+  let sx = 0, sy = 0, timer = null, ghost = null, target = null;
+  const clearTarget = () => { document.querySelectorAll('.chip.drop-on').forEach(x => x.classList.remove('drop-on')); target = null; };
+  const moveGhost = (x, y) => { if (ghost) { ghost.style.left = (x - ghost.offsetWidth / 2) + 'px'; ghost.style.top = (y - ghost.offsetHeight * 0.35) + 'px'; } };
+  card.addEventListener('contextmenu', e => e.preventDefault());
+  card.addEventListener('dragstart', e => e.preventDefault()); /* 防 <img> 原生拖图抢走手势（会触发 pointercancel 让拖拽中断） */
+  card.addEventListener('pointerdown', e => {
+    sx = e.clientX; sy = e.clientY;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      _favDragging = true;
+      try { card.setPointerCapture(e.pointerId); } catch (err) {} /* 捕获指针，拖到标签上松手 card 也能收到 pointerup */
+      window.__lpAt = Date.now();
+      card.classList.add('drag-src');
+      ghost = card.cloneNode(true);
+      ghost.classList.add('drag-ghost');
+      ghost.style.width = card.offsetWidth + 'px';
+      document.body.appendChild(ghost);
+      moveGhost(sx, sy);
+      if (navigator.vibrate) { try { navigator.vibrate(15); } catch (err) {} }
+    }, 450);
+  });
+  card.addEventListener('pointermove', e => {
+    if (timer && (Math.abs(e.clientX - sx) > 10 || Math.abs(e.clientY - sy) > 10)) { clearTimeout(timer); timer = null; }
+    if (!_favDragging || !ghost) return;
+    moveGhost(e.clientX, e.clientY);
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    const chip = hit && hit.closest ? hit.closest('.chip[data-cat]') : null;
+    clearTarget();
+    if (chip) { chip.classList.add('drop-on'); target = chip; }
+  });
+  const end = () => {
+    clearTimeout(timer); timer = null;
+    if (!_favDragging) return;
+    _favDragging = false;
+    card.classList.remove('drag-src');
+    if (ghost) { ghost.remove(); ghost = null; }
+    window.__lpAt = Date.now();
+    if (target) {
+      const cat = target.dataset.cat;
+      clearTarget();
+      if ((f.cat || '') !== cat) { f.cat = cat; save(); renderFavs(); toast(cat ? '已移到「' + cat + '」' : '已移到未分类'); }
+    } else clearTarget();
+  };
+  card.addEventListener('pointerup', end);
+  card.addEventListener('pointercancel', end);
+}
+
 function renderFavs() {
   const w = $('#view-fav'); w.innerHTML = '';
   if (favCatFilter !== '__all' && favCatFilter !== '' && !DB.favCats.includes(favCatFilter)) favCatFilter = '__all';
+  if (favCatFilter !== '__all' && favCatFilter !== '' && favCatHidden(favCatFilter)) favCatFilter = '__all';
   const vis = DB.favs.filter(f => favVisible(f));
   w.appendChild(el('div', 'sect', '我的收藏（' + vis.length + '）'));
   if (!DB.favs.length) { w.appendChild(el('div', 'empty', '还没有收藏。在详情页点「收藏」添加')); return; }
   const countFor = v => v === '__all' ? vis.length : v === '' ? vis.filter(f => !f.cat).length : vis.filter(f => f.cat === v).length;
   const row = el('div', 'chips');
-  const mk = (label, v) => { const c = el('div', 'chip' + (favCatFilter === v ? ' on' : ''), label + ' ' + countFor(v)); c.onclick = () => { favCatFilter = v; renderFavs(); }; row.appendChild(c); };
+  const mk = (label, v) => { const c = el('div', 'chip' + (favCatFilter === v ? ' on' : ''), label + ' ' + countFor(v)); if (v !== '__all') c.dataset.cat = v; c.onclick = () => { favCatFilter = v; renderFavs(); }; row.appendChild(c); };
   mk('全部', '__all'); mk('未分类', '');
-  for (const c of DB.favCats) mk(c, c);
+  for (const c of DB.favCats) if (!favCatHidden(c)) mk(c, c);
   const add = el('div', 'chip', '＋ 新建分类');
   add.onclick = () => askNewCat(name => { if (!DB.favCats.includes(name)) DB.favCats.push(name); favCatFilter = name; save(); renderFavs(); });
   row.appendChild(add);
@@ -1879,7 +1934,7 @@ function renderFavs() {
   const list = favCatFilter === '__all' ? vis : favCatFilter === '' ? vis.filter(f => !f.cat) : vis.filter(f => f.cat === favCatFilter);
   if (!list.length) { w.appendChild(el('div', 'empty', '这个分类里还没有收藏。打开任意影片详情页，点「收藏分类」归进来')); return; }
   const g = el('div', 'grid');
-  for (const f of list) g.appendChild(posterCard({ vod_id: f.vodId, vod_name: f.name, vod_pic: f.pic, vod_remarks: f.remarks }, f.api));
+  for (const f of list) { const card = posterCard({ vod_id: f.vodId, vod_name: f.name, vod_pic: f.pic, vod_remarks: f.remarks }, f.api, { noLP: true }); attachFavDrag(card, f); g.appendChild(card); }
   w.appendChild(g);
 }
 function renderHist() {
@@ -2180,7 +2235,7 @@ function sniffUrl(pageUrl) {
     if (!(window.AndroidBridge && AndroidBridge.sniff)) return res('');
     const id = ++sniffSeq; sniffCbs[id] = res;
     AndroidBridge.sniff(pageUrl, id);
-    setTimeout(() => { if (sniffCbs[id]) { delete sniffCbs[id]; res(''); } }, 23000);
+    setTimeout(() => { if (sniffCbs[id]) { delete sniffCbs[id]; res(''); } }, 13000);
   });
 }
 const sniffCache = new Map();
@@ -2188,25 +2243,71 @@ function sniffUrlCached(pageUrl) {
   if (!sniffCache.has(pageUrl)) {
     const p = sniffUrl(pageUrl);
     sniffCache.set(pageUrl, p);
-    if (sniffCache.size > 8) sniffCache.delete(sniffCache.keys().next().value);
+    if (sniffCache.size > 24) sniffCache.delete(sniffCache.keys().next().value);
   }
   return sniffCache.get(pageUrl);
 }
+const isStreamUrl = u => /\.(m3u8|mp4|mp3)(\?|$)/i.test(u || '');
+/* 默认线路：第一条线路是网页地址、其他线路有直链时落到直链线路——点播免嗅探秒开，用户仍可手动换线 */
+const pickDirectLine = lines => {
+  if (!lines || lines.length < 2) return 0;
+  const e0 = lines[0].eps && lines[0].eps[0];
+  if (!e0 || isStreamUrl(e0.url)) return 0;
+  const di = lines.findIndex(L => L.eps && L.eps[0] && isStreamUrl(L.eps[0].url));
+  return di > 0 ? di : 0;
+};
+/* 解析网页型播放地址：先嗅探；/play/<id> 型页面额外并行试拼 /index.m3u8（部分源站的固定规律），
+   校验返回内容确为 HLS 列表才采用，两路竞速取先到的真地址 */
+async function resolvePageUrl(pageUrl) {
+  const sniffP = sniffUrlCached(pageUrl);
+  if (/\/play\/[^/?#]+$/.test(pageUrl)) {
+    const cand = pageUrl.replace(/\/$/, '') + '/index.m3u8';
+    const pat = (async () => { try { const t = await withTimeout(fetchText(cand), 4500); return /#EXTM3U/.test(t) ? cand : ''; } catch { return ''; } })();
+    const r = await Promise.race([pat, sniffP]);
+    if (r) return r;
+  }
+  return sniffP;
+}
 async function playEpisode(lineIdx, epIdx, startPos) {
   const { api, vod, lines } = detailCtx;
-  const line = lines[lineIdx]; if (!line) return;
+  let line = lines[lineIdx]; if (!line) return;
   let ep = line.eps[epIdx]; if (!ep) return;
   detailCtx.lineIdx = lineIdx;
   closePlayer();
   playCtx = { api, vod, lineIdx, epIdx, ep };
-  if (!/\.(m3u8|mp4|mp3)(\?|$)/i.test(ep.url)) {
+  if (!isStreamUrl(ep.url)) {
     toast('正在解析播放地址…');
-    const real = await sniffUrlCached(ep.url);
-    if (real && /\.(m3u8|mp4|mp3)/i.test(real)) { ep = { ...ep, url: real }; playCtx.ep = ep; }
-    else {
-      if (window.AndroidBridge && AndroidBridge.openExternal) { AndroidBridge.openExternal(ep.url); toast('自动解析失败，已用浏览器打开原播放页'); }
-      else { window.open(ep.url, '_blank'); }
-      return;
+    /* 1) 同一集在其他线路有直链就直接用：多数源第二条线路就是直链，零等待、免嗅探 */
+    let switched = false;
+    for (let li = 0; li < lines.length && !switched; li++) {
+      if (li === lineIdx || !lines[li].eps.length) continue;
+      const ai = Math.min(epIdx, lines[li].eps.length - 1);
+      const alt = lines[li].eps[ai];
+      if (alt && isStreamUrl(alt.url)) {
+        lineIdx = li; epIdx = ai; line = lines[li]; ep = { ...alt };
+        detailCtx.lineIdx = li; playCtx.lineIdx = li; playCtx.epIdx = ai; playCtx.ep = ep;
+        toast('已自动切到直链线路「' + line.from + '」'); switched = true;
+      }
+    }
+    if (!switched) {
+      /* 2) 本线路解析（规律拼接与嗅探竞速） */
+      const real = await resolvePageUrl(ep.url);
+      if (real && isStreamUrl(real)) { ep = { ...ep, url: real }; playCtx.ep = ep; }
+      else {
+        /* 3) 铁律：播放永远在 App 内，解析失败绝不跳浏览器。
+           其他线路逐条解析兜底，全失败就留在详情页提示。 */
+        let ok = false;
+        for (let li = 0; li < lines.length && !ok; li++) {
+          if (li === lineIdx || !lines[li].eps.length) continue;
+          const ai = Math.min(epIdx, lines[li].eps.length - 1);
+          const alt = lines[li].eps[ai]; if (!alt) continue;
+          toast('本线路解析失败，自动换「' + lines[li].from + '」线路…');
+          if (isStreamUrl(alt.url)) { ep = { ...alt }; ok = true; }
+          else { const r2 = await resolvePageUrl(alt.url); if (r2 && isStreamUrl(r2)) { ep = { ...alt, url: r2 }; ok = true; } }
+          if (ok) { lineIdx = li; epIdx = ai; line = lines[li]; detailCtx.lineIdx = li; playCtx.lineIdx = li; playCtx.epIdx = ai; playCtx.ep = ep; }
+        }
+        if (!ok) { toast('解析失败：所有线路都没拿到播放地址，可点「换个源看这部」或稍后再试'); return; }
+      }
     }
   }
   const wrap = el('div'); wrap.id = 'playerWrap';
@@ -2265,7 +2366,7 @@ async function playEpisode(lineIdx, epIdx, startPos) {
          初始带宽估计用上次实测值（DB.bwEst，首次 4Mbps）→ 首片就选接近最高的档，实测后自动升到最高；
          网速掉下去 ABR 会自动降一档保流畅，再自动升回来。用户在「清晰度」里手选的档仍是锁定。
        - 分片超时 20s→10s：某个 CDN 节点挂死时不等满 20 秒就重试。 */
-    hls = new Hls({ maxBufferLength: 90, maxMaxBufferLength: 300, maxBufferSize: 100 * 1000 * 1000, backBufferLength: 30, startLevel: -1, testBandwidth: false, startFragPrefetch: true, abrEwmaDefaultEstimate: (DB.srcStat[detailCtx.api] && DB.srcStat[detailCtx.api].bw) || DB.bwEst || 4000000, abrBandWidthFactor: 0.85, fragLoadingMaxRetry: 6, fragLoadingTimeOut: 10000, fragLoadingRetryDelay: 500, manifestLoadingMaxRetry: 3, manifestLoadingTimeOut: 8000, levelLoadingTimeOut: 8000, levelLoadingMaxRetry: 4, maxStarvationDelay: 4, nudgeMaxRetry: 5 });
+    hls = new Hls({ maxBufferLength: 90, maxMaxBufferLength: 300, maxBufferSize: 100 * 1000 * 1000, backBufferLength: 30, startLevel: -1, testBandwidth: false, startFragPrefetch: true, abrEwmaDefaultEstimate: (DB.srcStat[detailCtx.api] && DB.srcStat[detailCtx.api].bw) || DB.bwEst || 4000000, abrBandWidthFactor: 0.85, abrEwmaFastVoD: 3, abrEwmaSlowVoD: 8, capLevelToPlayerSize: true, fragLoadingMaxRetry: 6, fragLoadingTimeOut: 10000, fragLoadingRetryDelay: 500, manifestLoadingMaxRetry: 3, manifestLoadingTimeOut: 8000, levelLoadingTimeOut: 8000, levelLoadingMaxRetry: 4, maxStarvationDelay: 4, nudgeMaxRetry: 5 });
     hls.loadSource(ep.url); hls.attachMedia(vid); window.__hls = hls;
     window.__qManual = false;
     if (ep.ted) initSubs(ep.url, vid);
@@ -2275,6 +2376,7 @@ async function playEpisode(lineIdx, epIdx, startPos) {
       vid.play().catch(() => {});
       const nxt = line.eps[epIdx + 1];
       if (nxt && nxt.url.includes('.m3u8')) warmNext(nxt.url);   // 下一集深度预热：清单+媒体清单+首分片
+      else if (nxt && !isStreamUrl(nxt.url)) resolvePageUrl(nxt.url).catch(() => {});   // 下一集是网页地址：提前解析进缓存
     });
     let netRetry = 0;
     hls.on(Hls.Events.ERROR, (ev, data) => {
@@ -2656,8 +2758,9 @@ setTimeout(async () => {
       /* 用户正在看搜索结果或详情时，只更新延迟数据和排序，不抢界面、不换源 */
       if (detailCtx || homeMode !== 'browse' || view !== 'home') return;
       const best = [...liveSources()].sort(bySpeed)[0];
-      if (best && (!curSrc || curSrc.api !== best.api)) { curSrc = best; classes = []; curCat = ''; renderSrcChips(); loadClasses().then(renderCatChips); }
-      renderHome();
+      /* 只有真换了源才重渲首页；没换源只更新延迟排序，绝不中途重建网格
+         （否则开机约半分钟时首页会闪一下、滚动位置丢失、海报全部重载） */
+      if (best && (!curSrc || curSrc.api !== best.api)) { curSrc = best; classes = []; curCat = ''; renderSrcChips(); loadClasses().then(renderCatChips); renderHome(); }
     });
   } }, 25000);
 }, 500);

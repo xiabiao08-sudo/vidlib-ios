@@ -21,10 +21,15 @@
   .chips::-webkit-scrollbar{ display:none; }
   .chip{ flex:0 0 auto; background:var(--card); border:1px solid var(--line); color:var(--txt); border-radius:16px; padding:6px 13px; font-size:13px; cursor:pointer; white-space:nowrap; }
   .chip.on{ background:var(--acc); color:#191204; font-weight:700; border-color:var(--acc); }
+  .chip.drop-on{ background:var(--acc2); color:#fff; border-color:var(--acc2); font-weight:700; }
+  .poster.drag-src{ opacity:.35; }
+  .drag-ghost{ position:fixed; z-index:200; pointer-events:none; opacity:.92; box-shadow:0 12px 32px rgba(0,0,0,.55); border-radius:10px; }
   .sect{ font-size:16px; font-weight:700; margin:14px 0 8px; }
   .sect .more{ float:right; font-size:12px; color:var(--mut); font-weight:400; }
   .grid{ display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
   .poster{ background:var(--card); border-radius:10px; overflow:hidden; cursor:pointer; position:relative; }
+  .poster{ -webkit-user-select:none; user-select:none; }
+  .poster img{ -webkit-user-drag:none; }
   .poster img{ width:100%; aspect-ratio:3/4.2; object-fit:cover; display:block; background:#23262e; }
   .badge{ position:absolute; top:6px; left:6px; background:rgba(0,0,0,.72); color:var(--acc); font-size:11px; font-weight:700; padding:2px 7px; border-radius:9px; }
   .badge.en{ left:auto; right:6px; background:var(--acc2); color:#fff; }
@@ -151,7 +156,6 @@
   <div data-view="src">源管理</div>
 </nav>
 <script src="hls.min.js"></script>
-<script src="data/ted_all2.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
