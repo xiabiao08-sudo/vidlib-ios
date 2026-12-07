@@ -755,6 +755,38 @@ const playTier = it => {
   if (!lines.length) return 3;
   return lines.some(L => L.eps.some(e => isStreamUrl(e.url))) ? 0 : 1;
 };
+/* 搜索验活（Mane 定规矩：打不开的源不要展示）：取该源前两条结果逐个验——
+   详情拉不到/没有线路 = 打不开；直链线路验播放列表是否真返回 HLS；
+   网页线路先验规律拼链，拼不通再验页面本身能否打开（点播时还有应用内解析兜底）。
+   任一条验过即算这个源能打开。验过的详情会进缓存，点开时更快。 */
+async function verifySourcePlayable(api, list) {
+  for (const it of list.slice(0, 2)) {
+    try {
+      const d = await withTimeout(getDetail(api, it.vod_id), 6000);
+      if (!d.lines || !d.lines.length) continue;
+      /* 逐条线路验首集（和播放器一样：一条线路不行还有下一条，全灭才算打不开），默认线路排最前 */
+      const order = [pickDirectLine(d.lines), ...d.lines.keys()].filter((v, i, a) => a.indexOf(v) === i);
+      for (const li of order) {
+        const ep = (d.lines[li] || {}).eps?.[0];
+        if (!ep || !ep.url) continue;
+        if (isStreamUrl(ep.url)) {
+          const t = await withTimeout(fetchText(ep.url), 4000).catch(() => '');
+          if (/#EXTM3U/.test(t)) return true;
+          continue;
+        }
+        if (/\/play\/[^/?#]+$/.test(ep.url)) {
+          const cand = ep.url.replace(/\/$/, '') + '/index.m3u8';
+          const t = await withTimeout(fetchText(cand), 4000).catch(() => '');
+          if (/#EXTM3U/.test(t)) return true;
+          continue;
+        }
+        const pt = await withTimeout(fetchText(ep.url), 4000).catch(() => '');
+        if (pt && /m3u8|player|video/i.test(pt)) return true; /* 播放页里有播放器/流地址痕迹才算能打开（404 错误页不算） */
+      }
+    } catch (e) { /* 换下一条结果再验 */ }
+  }
+  return false;
+}
 async function doSearch() {
   const kw = $('#kw').value.trim();
   if (!kw) return;
@@ -765,15 +797,14 @@ async function doSearch() {
   w.appendChild(el('div', 'sect', '搜索「' + esc(kw) + '」'));
   const all = [...liveSources()].sort(bySpeed); /* 延迟低的源先搜、结果先出 */
   const prog = el('div', 'empty', '搜索中…'); w.appendChild(prog);
-  let done = 0, total = 0, slow = 0;
-  const upd = () => { prog.textContent = `已搜 ${done}/${all.length} 个源 · 找到 ${total} 条` + (slow ? ` · ${slow} 个超时跳过` : '') + (done < all.length ? ' · 搜索中…' : ''); };
+  let done = 0, total = 0, slow = 0, dead = 0;
+  const upd = () => { prog.textContent = `已搜 ${done}/${all.length} 个源 · 找到 ${total} 条` + (dead ? ` · ${dead} 个源打不开已隐藏` : '') + (slow ? ` · ${slow} 个超时跳过` : '') + (done < all.length ? ' · 搜索中…' : ''); };
   upd();
-  /* 展示顺序（Mane 定）：能播的排第一，其次延迟从低到高。
-     分组（源）顺序：有直链结果的源在前，同组按延迟升序；组内条目：有直链的在前。
-     每有新源返回就重排一次，全部搜完时即为最终顺序。 */
+  /* 展示顺序（Mane 定）：先逐源验活——打不开的源整组不展示；能打开的按延迟从低到高排。
+     组内条目仍把有直链的排前面。每有新源验完就重排一次，全部搜完时即为最终顺序。 */
   const sections = [];
   const layoutSections = () => {
-    sections.sort((a, b) => (a.hasDirect === b.hasDirect ? (a.speed - b.speed) : (a.hasDirect ? -1 : 1)));
+    sections.sort((a, b) => a.speed - b.speed);
     for (const x of sections) { prog.before(x.secEl); prog.before(x.gridEl); }
   };
   const runOne = async s => {
@@ -783,12 +814,14 @@ async function doSearch() {
       const list = d.list || [];
       done++;
       if (list.length) {
+        if (!(await verifySourcePlayable(s.api, list))) { dead++; if (seq === searchSeq) upd(); return; }
+        if (seq !== searchSeq) return;
         total += list.length;
         const items = list.map(it => ({ it, tier: playTier(it) })).sort((a, b) => a.tier - b.tier);
         const sec = el('div', 'sect', esc(s.name) + ` <span class="more">${list.length} 条</span>`);
         const g = el('div', 'grid');
         for (const x of items) g.appendChild(posterCard(x.it, s.api));
-        sections.push({ secEl: sec, gridEl: g, hasDirect: items.some(x => x.tier === 0), speed: DB.speed[s.api] != null ? DB.speed[s.api] : 1e9 });
+        sections.push({ secEl: sec, gridEl: g, speed: DB.speed[s.api] != null ? DB.speed[s.api] : 1e9 });
         layoutSections();
       }
     } catch (e) { done++; slow++; }
@@ -799,7 +832,7 @@ async function doSearch() {
   const worker = async () => { while (nextIdx < all.length) { const s = all[nextIdx++]; await runOne(s); } };
   await Promise.allSettled(Array.from({ length: Math.min(16, all.length) }, worker));
   if (seq !== searchSeq) return;
-  prog.textContent = total ? `搜索完成 · 共 ${total} 条` + (slow ? `（${slow} 个源超时跳过）` : '') : '所有源都没有找到。换个关键词，或确认网络/VPN 状态后重试';
+  prog.textContent = total ? `搜索完成 · 共 ${total} 条` + (dead ? `（${dead} 个源打不开，已隐藏）` : '') + (slow ? `（${slow} 个源超时跳过）` : '') : (dead ? '找到的源都打不开，已全部隐藏。换个关键词，或确认网络/VPN 状态后重试' : '所有源都没有找到。换个关键词，或确认网络/VPN 状态后重试');
 }
 $('#searchBtn').onclick = doSearch;
 $('#kw').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
