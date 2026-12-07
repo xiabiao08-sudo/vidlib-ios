@@ -748,6 +748,13 @@ function renderCatChips() {
 
 /* ---------------- 搜索（全源聚合） ---------------- */
 let searchSeq = 0;
+/* 搜索结果的可播级别：0=有直链线路（点开就播） 1=只有网页线路（可解析） 2.5=结果没带播放数据（未知） 3=没有播放地址 */
+const playTier = it => {
+  if (!it || it.vod_play_url == null) return 2.5;
+  const lines = parseLines(it);
+  if (!lines.length) return 3;
+  return lines.some(L => L.eps.some(e => isStreamUrl(e.url))) ? 0 : 1;
+};
 async function doSearch() {
   const kw = $('#kw').value.trim();
   if (!kw) return;
@@ -761,6 +768,14 @@ async function doSearch() {
   let done = 0, total = 0, slow = 0;
   const upd = () => { prog.textContent = `已搜 ${done}/${all.length} 个源 · 找到 ${total} 条` + (slow ? ` · ${slow} 个超时跳过` : '') + (done < all.length ? ' · 搜索中…' : ''); };
   upd();
+  /* 展示顺序（Mane 定）：能播的排第一，其次延迟从低到高。
+     分组（源）顺序：有直链结果的源在前，同组按延迟升序；组内条目：有直链的在前。
+     每有新源返回就重排一次，全部搜完时即为最终顺序。 */
+  const sections = [];
+  const layoutSections = () => {
+    sections.sort((a, b) => (a.hasDirect === b.hasDirect ? (a.speed - b.speed) : (a.hasDirect ? -1 : 1)));
+    for (const x of sections) { prog.before(x.secEl); prog.before(x.gridEl); }
+  };
   const runOne = async s => {
     try {
       const d = await withTimeout(apiSearch(s.api, { wd: kw, pg: 1 }), 6000);
@@ -769,10 +784,12 @@ async function doSearch() {
       done++;
       if (list.length) {
         total += list.length;
+        const items = list.map(it => ({ it, tier: playTier(it) })).sort((a, b) => a.tier - b.tier);
         const sec = el('div', 'sect', esc(s.name) + ` <span class="more">${list.length} 条</span>`);
         const g = el('div', 'grid');
-        for (const it of list) g.appendChild(posterCard(it, s.api));
-        prog.before(sec); prog.before(g);
+        for (const x of items) g.appendChild(posterCard(x.it, s.api));
+        sections.push({ secEl: sec, gridEl: g, hasDirect: items.some(x => x.tier === 0), speed: DB.speed[s.api] != null ? DB.speed[s.api] : 1e9 });
+        layoutSections();
       }
     } catch (e) { done++; slow++; }
     if (seq === searchSeq) upd();
@@ -1859,54 +1876,53 @@ let favCatFilter = '__all';
 let dlFolderFilter = '__all';
 /* 收藏拖拽归类：长按卡片（约 0.45 秒）进入拖动，拖到上方分类标签上松手即归类。
    收藏页因此不用长按信息窗（详情页里信息更全）；拖动时全局拦截触摸滚动防页面跟着跑 */
-let _favDragging = false;
-document.addEventListener('touchmove', e => { if (_favDragging) e.preventDefault(); }, { passive: false });
-function attachFavDrag(card, f) {
-  let sx = 0, sy = 0, timer = null, ghost = null, target = null;
-  const clearTarget = () => { document.querySelectorAll('.chip.drop-on').forEach(x => x.classList.remove('drop-on')); target = null; };
-  const moveGhost = (x, y) => { if (ghost) { ghost.style.left = (x - ghost.offsetWidth / 2) + 'px'; ghost.style.top = (y - ghost.offsetHeight * 0.35) + 'px'; } };
+/* 收藏多选（仿手机相册）：长按卡片进入多选模式，卡片右上角出现小圈，点按打钩/取消，
+   顶部操作条可全选、批量「移到分类」——一次归类多部，不用一部部拖 */
+let favSelMode = false; const favSel = new Set();
+function attachFavPress(card, f) {
+  let sx = 0, sy = 0, timer = null;
   card.addEventListener('contextmenu', e => e.preventDefault());
-  card.addEventListener('dragstart', e => e.preventDefault()); /* 防 <img> 原生拖图抢走手势（会触发 pointercancel 让拖拽中断） */
   card.addEventListener('pointerdown', e => {
     sx = e.clientX; sy = e.clientY;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      _favDragging = true;
-      try { card.setPointerCapture(e.pointerId); } catch (err) {} /* 捕获指针，拖到标签上松手 card 也能收到 pointerup */
+      timer = null;
       window.__lpAt = Date.now();
-      card.classList.add('drag-src');
-      ghost = card.cloneNode(true);
-      ghost.classList.add('drag-ghost');
-      ghost.style.width = card.offsetWidth + 'px';
-      document.body.appendChild(ghost);
-      moveGhost(sx, sy);
-      if (navigator.vibrate) { try { navigator.vibrate(15); } catch (err) {} }
+      if (!favSelMode) {
+        favSelMode = true; favSel.clear(); favSel.add(f.key);
+        if (navigator.vibrate) { try { navigator.vibrate(15); } catch (err) {} }
+        renderFavs();
+      }
     }, 450);
   });
-  card.addEventListener('pointermove', e => {
-    if (timer && (Math.abs(e.clientX - sx) > 10 || Math.abs(e.clientY - sy) > 10)) { clearTimeout(timer); timer = null; }
-    if (!_favDragging || !ghost) return;
-    moveGhost(e.clientX, e.clientY);
-    const hit = document.elementFromPoint(e.clientX, e.clientY);
-    const chip = hit && hit.closest ? hit.closest('.chip[data-cat]') : null;
-    clearTarget();
-    if (chip) { chip.classList.add('drop-on'); target = chip; }
-  });
-  const end = () => {
-    clearTimeout(timer); timer = null;
-    if (!_favDragging) return;
-    _favDragging = false;
-    card.classList.remove('drag-src');
-    if (ghost) { ghost.remove(); ghost = null; }
-    window.__lpAt = Date.now();
-    if (target) {
-      const cat = target.dataset.cat;
-      clearTarget();
-      if ((f.cat || '') !== cat) { f.cat = cat; save(); renderFavs(); toast(cat ? '已移到「' + cat + '」' : '已移到未分类'); }
-    } else clearTarget();
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  card.addEventListener('pointermove', e => { if (timer && (Math.abs(e.clientX - sx) > 10 || Math.abs(e.clientY - sy) > 10)) cancel(); });
+  card.addEventListener('pointerup', cancel);
+  card.addEventListener('pointercancel', cancel);
+}
+function exitFavSel() { favSelMode = false; favSel.clear(); renderFavs(); }
+function pickFavCatForSel() {
+  const n = favSel.size; if (!n) { toast('先点选要归类的收藏'); return; }
+  const m = el('div', 'modal'); m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:200;display:flex;align-items:flex-end;justify-content:center';
+  const card = el('div'); card.style.cssText = 'background:var(--card);border-radius:14px 14px 0 0;padding:16px;width:100%;max-width:520px;max-height:70vh;overflow:auto';
+  card.appendChild(el('div', 'sect', '把已选 ' + n + ' 项移到…'));
+  const row = el('div', 'chips'); row.style.flexWrap = 'wrap';
+  const doMove = cat => {
+    let moved = 0;
+    for (const f of DB.favs) if (favSel.has(f.key) && favVisible(f)) { f.cat = cat; moved++; }
+    save(); m.remove(); exitFavSel();
+    toast('已把 ' + moved + ' 项移到' + (cat ? '「' + cat + '」' : '未分类'));
   };
-  card.addEventListener('pointerup', end);
-  card.addEventListener('pointercancel', end);
+  const mkPick = (label, v) => { const c = el('div', 'chip', label); c.onclick = () => doMove(v); row.appendChild(c); };
+  mkPick('未分类', '');
+  for (const c of DB.favCats) if (!favCatHidden(c)) mkPick(c, c);
+  const add = el('div', 'chip', '＋ 新建分类'); add.onclick = () => { m.remove(); askNewCat(name => { if (!DB.favCats.includes(name)) { DB.favCats.push(name); save(); } pickFavCatForSel(); }); };
+  row.appendChild(add);
+  card.appendChild(row);
+  const cancel = el('button', 'ghost', '取消'); cancel.style.cssText = 'width:100%;margin-top:12px'; cancel.onclick = () => m.remove();
+  card.appendChild(cancel);
+  m.appendChild(card); m.onclick = e => { if (e.target === m) m.remove(); };
+  document.body.appendChild(m);
 }
 
 function renderFavs() {
@@ -1914,27 +1930,59 @@ function renderFavs() {
   if (favCatFilter !== '__all' && favCatFilter !== '' && !DB.favCats.includes(favCatFilter)) favCatFilter = '__all';
   if (favCatFilter !== '__all' && favCatFilter !== '' && favCatHidden(favCatFilter)) favCatFilter = '__all';
   const vis = DB.favs.filter(f => favVisible(f));
+  /* 多选集合只保留当前可见的收藏（锁定后隐藏的自动剔除，绝不误操作） */
+  if (favSelMode) for (const k of [...favSel]) { const f = DB.favs.find(x => x.key === k); if (!f || !favVisible(f)) favSel.delete(k); }
   w.appendChild(el('div', 'sect', '我的收藏（' + vis.length + '）'));
-  if (!DB.favs.length) { w.appendChild(el('div', 'empty', '还没有收藏。在详情页点「收藏」添加')); return; }
+  if (!DB.favs.length) { favSelMode = false; favSel.clear(); w.appendChild(el('div', 'empty', '还没有收藏。在详情页点「收藏」添加')); return; }
   const countFor = v => v === '__all' ? vis.length : v === '' ? vis.filter(f => !f.cat).length : vis.filter(f => f.cat === v).length;
   const row = el('div', 'chips');
-  const mk = (label, v) => { const c = el('div', 'chip' + (favCatFilter === v ? ' on' : ''), label + ' ' + countFor(v)); if (v !== '__all') c.dataset.cat = v; c.onclick = () => { favCatFilter = v; renderFavs(); }; row.appendChild(c); };
+  const mk = (label, v) => { const c = el('div', 'chip' + (favCatFilter === v ? ' on' : ''), label + ' ' + countFor(v)); c.onclick = () => { favCatFilter = v; renderFavs(); }; row.appendChild(c); };
   mk('全部', '__all'); mk('未分类', '');
   for (const c of DB.favCats) if (!favCatHidden(c)) mk(c, c);
   const add = el('div', 'chip', '＋ 新建分类');
   add.onclick = () => askNewCat(name => { if (!DB.favCats.includes(name)) DB.favCats.push(name); favCatFilter = name; save(); renderFavs(); });
   row.appendChild(add);
   w.appendChild(row);
-  if (favCatFilter !== '__all' && favCatFilter !== '') {
+  if (favCatFilter !== '__all' && favCatFilter !== '' && !favSelMode) {
     const del = el('button', 'ghost', '删除分类「' + favCatFilter + '」（里面的收藏回到未分类）');
     del.style.cssText = 'width:100%;margin-bottom:10px';
     del.onclick = () => { for (const f of DB.favs) if (f.cat === favCatFilter) f.cat = ''; DB.favCats = DB.favCats.filter(c => c !== favCatFilter); favCatFilter = '__all'; save(); renderFavs(); toast('分类已删除'); };
     w.appendChild(del);
   }
   const list = favCatFilter === '__all' ? vis : favCatFilter === '' ? vis.filter(f => !f.cat) : vis.filter(f => f.cat === favCatFilter);
+  if (favSelMode) {
+    const bar = el('div', 'selbar');
+    bar.appendChild(el('span', 'selbar-t', '已选 ' + favSel.size + ' 项'));
+    const all = el('button', 'ghost', '全选本页');
+    all.onclick = () => { for (const f of list) favSel.add(f.key); renderFavs(); };
+    const move = el('button', '', '移到分类…'); move.onclick = pickFavCatForSel;
+    const done = el('button', 'ghost', '完成'); done.onclick = exitFavSel;
+    bar.appendChild(all); bar.appendChild(move); bar.appendChild(done);
+    w.appendChild(bar);
+    w.appendChild(el('div', 'empty', '点按卡片打钩选择，可跨分类多选，再点「移到分类」一次归好'));
+  }
   if (!list.length) { w.appendChild(el('div', 'empty', '这个分类里还没有收藏。打开任意影片详情页，点「收藏分类」归进来')); return; }
-  const g = el('div', 'grid');
-  for (const f of list) { const card = posterCard({ vod_id: f.vodId, vod_name: f.name, vod_pic: f.pic, vod_remarks: f.remarks }, f.api, { noLP: true }); attachFavDrag(card, f); g.appendChild(card); }
+  const g = el('div', 'grid' + (favSelMode ? ' selmode' : ''));
+  g.addEventListener('click', e => {
+    if (!favSelMode) return;
+    const card = e.target.closest && e.target.closest('.poster');
+    if (!card || !card.dataset.fkey) return;
+    e.stopPropagation(); e.preventDefault();
+    const k = card.dataset.fkey;
+    if (favSel.has(k)) favSel.delete(k); else favSel.add(k);
+    renderFavs();
+  }, true);
+  for (const f of list) {
+    const card = posterCard({ vod_id: f.vodId, vod_name: f.name, vod_pic: f.pic, vod_remarks: f.remarks }, f.api, { noLP: true });
+    card.dataset.fkey = f.key;
+    if (favSelMode) {
+      const on = favSel.has(f.key);
+      if (on) card.classList.add('sel-on');
+      card.appendChild(el('span', 'selbox' + (on ? ' on' : '')));
+      attachFavPress(card, f);
+    } else attachFavPress(card, f);
+    g.appendChild(card);
+  }
   w.appendChild(g);
 }
 function renderHist() {

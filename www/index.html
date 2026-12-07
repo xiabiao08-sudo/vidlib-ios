@@ -121,6 +121,12 @@
   @keyframes sksh{ to{ background-position:-200% 0; } }
   :focus-visible{ outline:2px solid var(--acc); outline-offset:1px; }
   @media (prefers-reduced-motion: reduce){ *{ animation:none !important; transition:none !important; } }
+  .selbox{ position:absolute; top:6px; right:6px; width:23px; height:23px; border-radius:50%; border:2px solid rgba(255,255,255,.92); background:rgba(0,0,0,.38); z-index:4; box-sizing:border-box; }
+  .selbox.on{ background:#2f7cf6; border-color:#2f7cf6; }
+  .selbox.on::after{ content:'✓'; color:#fff; font-size:14px; font-weight:700; position:absolute; inset:0; display:flex; align-items:center; justify-content:center; }
+  .poster.sel-on{ outline:2px solid #2f7cf6; outline-offset:-2px; }
+  .selbar{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  .selbar-t{ font-weight:700; margin-right:2px; }
 </style>
 </head>
 <body>
