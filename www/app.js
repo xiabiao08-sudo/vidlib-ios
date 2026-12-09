@@ -106,10 +106,361 @@ function srcScore(api) {
   return sc;
 }
 const rankSources = list => [...list].sort((a, b) => (srcScore(b.api) - srcScore(a.api)) || bySpeed(a, b));
+/* ================= v0.14 性能升级（P0–P5） ================= */
+/* ---- P0 播放 QoE 埋点：分段耗时/卡顿/换源，只存本地聚合值（求和+计数，不存明细、不上传） ---- */
+if (!DB.qoe) DB.qoe = {};
+const qoeFor = api => DB.qoe[api] || (DB.qoe[api] = { n: 0, ttfp: 0, parse: 0, parseN: 0, mani: 0, frag: 0, stalls: 0, stallMs: 0, fails: 0, swaps: 0, shaka: 0, cStalls: 0, pen: 0, repStalls: 0, fragSwaps: 0, earlySwaps: 0 });
+function qoeRecord(api, r) {
+  if (!api || !api.startsWith('http')) return;
+  const q = qoeFor(api);
+  if (r.ttfp != null || r.fail) q.n++;
+  if (r.ttfp > 0) q.ttfp += r.ttfp;
+  if (r.parse >= 0 && r.parse != null) { q.parse += r.parse; q.parseN++; }
+  if (r.mani > 0) q.mani += r.mani;
+  if (r.frag > 0) q.frag += r.frag;
+  if (r.stalls) q.stalls += r.stalls;
+  if (r.stallMs) q.stallMs += r.stallMs;
+  if (r.fail) q.fails++;
+  if (r.swaps) q.swaps += r.swaps;
+  if (r.shaka) q.shaka++;
+  /* v0.14.2 卡顿分类与措施计数：cStalls=C 类（缺陷流）卡顿 / pen=惩罚触发 / repStalls=180s 内重复卡顿 / fragSwaps=分片级转移 / earlySwaps=低水位提前换线 */
+  if (r.cStalls) q.cStalls = (q.cStalls || 0) + r.cStalls;
+  if (r.pen) q.pen = (q.pen || 0) + r.pen;
+  if (r.repStalls) q.repStalls = (q.repStalls || 0) + r.repStalls;
+  if (r.fragSwaps) q.fragSwaps = (q.fragSwaps || 0) + r.fragSwaps;
+  if (r.earlySwaps) q.earlySwaps = (q.earlySwaps || 0) + r.earlySwaps;
+  const keys = Object.keys(DB.qoe);           /* 防膨胀：最多留 80 个源的聚合 */
+  if (keys.length > 80) delete DB.qoe[keys[0]];
+  saveSoon();
+}
+/* ---- P1 线路评分：EWMA 解析耗时 + 成败计数，按「源|线路名」持久化，
+        搜索验活排序与播放选线共用这一份（srcScore 管源级，这里管线路级） ---- */
+if (!DB.lineStat) DB.lineStat = {};
+const lineKey = (api, from) => api + '|' + from;
+function lineStatFor(api, from) { const k = lineKey(api, from); return DB.lineStat[k] || (DB.lineStat[k] = { ok: 0, fail: 0, ms: 0 }); }
+function lineResolved(api, from, ms, ok) {
+  const st = lineStatFor(api, from);
+  if (ok) { st.ok++; st.ms = st.ms ? Math.round(st.ms * 0.7 + ms * 0.3) : Math.round(ms); }
+  else st.fail++;
+  const keys = Object.keys(DB.lineStat);
+  if (keys.length > 300) delete DB.lineStat[keys[0]];
+  saveSoon();
+}
+/* 线路综合分：成功率优先，其次解析耗时（越小越好）；无数据给中性分 */
+function lineScoreVal(api, from) {
+  const st = DB.lineStat[lineKey(api, from)];
+  let sc = 0;
+  if (st && (st.ok || st.fail)) {
+    const rate = st.ok / Math.max(1, st.ok + st.fail);
+    sc = rate * 1000 - Math.min(600, st.ms || 0);
+  }
+  if (DB.optPenalty) sc -= Math.round(linePenaltyFactor(api, from) * 1500);   /* S3：受罚线路临时压低（线性衰减） */
+  return sc;
+}
+/* ---- S3 卡顿惩罚期（Havik 数据：卡顿后 3 分钟内重复卡顿占总卡顿时长 55–65%） ----
+   线路级：penalizeLine 后 PEN_MS 内该线路评分被压低（lineScoreVal 里线性衰减，到期自动放回），会话级不落盘；
+   档位级：hls.js 1.7.4 官方旋钮 errorPenaltyExpireMs（见 hlsConfig）管「出错档位」的惩罚过期，
+   本函数的 applyLevelPenalty（playEpisode 内）管「卡顿档位」——卡顿未必伴随加载错误，官方旋钮覆盖不到，
+   故用 autoLevelCapping 临时封顶到受罚档的下一档、到期恢复，与官方旋钮同为 3 分钟。 */
+const PEN_MS = 3 * 60 * 1000;
+const linePenalties = new Map();   /* lineKey -> 解禁时间戳 */
+function penalizeLine(api, from) {
+  if (!DB.optPenalty) return false;
+  const k = lineKey(api, from), now = Date.now();
+  const fresh = !((linePenalties.get(k) || 0) > now);
+  linePenalties.set(k, now + PEN_MS);
+  return fresh;
+}
+function linePenaltyFactor(api, from) {
+  const k = lineKey(api, from);
+  const u = linePenalties.get(k);
+  if (!u) return 0;
+  const left = u - Date.now();
+  if (left <= 0) { linePenalties.delete(k); return 0; }
+  return left / PEN_MS;
+}
+/* ---- S1 分片并行 loader + S4 分片级故障转移（共用同一个 fLoader 拦截层） ----
+   背景：hls.js 默认串行逐片下载，每片独付 RTT+慢启动；CMS 免费 CDN 普遍按单连接限速。
+   做法：fLoader 只拦截 fragment 请求——命中内存缓存直接给；未命中才走内核默认 loader（单例内嵌），
+   同时由 playEpisode 的 FRAG_LOADING 钩子把播放头前方 K=3 片并行预取进同一缓存（独立连接流水线）。
+   与 P3 预取池（pfPool）的分工：pfPool 管「跨集预热」（首集/下一集分片，fetch 只暖 HTTP 缓存、不留 body、并发 8）；
+   本层管「本集播放流水线」（ArrayBuffer 内存缓存、K=3、按会话失效）。两者目标不同故池子独立，
+   但共用同一条纪律：遇 403 立即降并发（pfPool 减半、本层 K 降到 1，成功后逐步恢复）。
+   串台防护（最高风险点）：缓存按 fragLC.session 代际隔离，playEpisode 每次起播/换线先 fragSessionReset()，
+   旧代际的预取结果一律丢弃；且缓存键=完整 URL（不同线路/集数 URL 天然不同）。 */
+const FRAG_K = 3;
+const fragLC = { session: 0, cache: new Map(), bytes: 0, inflight: new Map(), active: 0, k: FRAG_K, okRun: 0, altPl: new Map() };
+window.__fragLC = fragLC;
+function fragCacheLimit() { return DB.bufMode === 'save' ? 20 * 1000 * 1000 : DB.bufMode === 'smooth' ? 48 * 1000 * 1000 : 32 * 1000 * 1000; }
+function fragKey(url, rs, re) { return url + '|' + (rs || 0) + '|' + (re || 0); }
+function fragSessionReset() { fragLC.session++; fragLC.cache.clear(); fragLC.bytes = 0; fragLC.inflight.clear(); fragLC.altPl.clear(); fragLC.active = 0; }
+function fragCacheGet(key) {
+  const e = fragLC.cache.get(key);
+  if (!e) return null;
+  fragLC.cache.delete(key); fragLC.cache.set(key, e);   /* LRU：命中挪到最新 */
+  return e.data;
+}
+function fragCachePut(key, data) {
+  if (!data || !data.byteLength || data.byteLength > 16 * 1000 * 1000) return;
+  const old = fragLC.cache.get(key);
+  if (old) { fragLC.bytes -= old.size; fragLC.cache.delete(key); }
+  const copy = data.slice(0);   /* 必须拷贝：原 buffer 会被 transmux worker transfer 走（neutering） */
+  fragLC.cache.set(key, { data: copy, size: copy.byteLength });
+  fragLC.bytes += copy.byteLength;
+  const lim = fragCacheLimit();
+  while (fragLC.bytes > lim && fragLC.cache.size > 1) {
+    const k0 = fragLC.cache.keys().next().value;
+    fragLC.bytes -= fragLC.cache.get(k0).size; fragLC.cache.delete(k0);
+  }
+}
+function fragFetchBuf(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const to = timeoutMs ? setTimeout(() => { try { ctl && ctl.abort(); } catch (e) {} reject(new Error('timeout')); }, timeoutMs) : 0;
+    fetch(url, ctl ? { signal: ctl.signal } : undefined).then(r => {
+      if (r.status === 403) { fragLC.k = 1; fragLC.okRun = 0; }
+      if (!r.ok) throw new Error('http ' + r.status);
+      return r.arrayBuffer();
+    }).then(buf => { clearTimeout(to); resolve(buf); }, e => { clearTimeout(to); reject(e); });
+  });
+}
+/* 预取一片（去重+并发门+代际校验）；成功攒够 10 次且 K 被 403 压低过，恢复一档 */
+function prefetchFrag(url) {
+  if (!DB.optParLoader || !url) return;
+  const key = fragKey(url, 0, 0);
+  if (fragLC.cache.has(key) || fragLC.inflight.has(key)) return;
+  if (fragLC.active >= fragLC.k) return;
+  const session = fragLC.session;
+  fragLC.active++;
+  const p = fragFetchBuf(url, 15000)
+    .then(buf => {
+      if (session === fragLC.session) {
+        fragCachePut(key, buf);
+        if (fragLC.k < FRAG_K && ++fragLC.okRun >= 10) { fragLC.k++; fragLC.okRun = 0; }
+      }
+      return buf;
+    })
+    .finally(() => { fragLC.active--; if (fragLC.inflight.get(key) === p) fragLC.inflight.delete(key); });
+  fragLC.inflight.set(key, p);
+  p.catch(() => {});
+}
+/* S4：备选线路的媒体分片表（解析并缓存 5 分钟）；master 清单自动下钻一层 */
+async function altPlaylistSegs(plUrl) {
+  const c = fragLC.altPl.get(plUrl);
+  if (c && Date.now() - c.ts < 5 * 60 * 1000) return c.segs;
+  const txt = await fetchText(plUrl).catch(() => '');
+  if (!txt) return null;
+  if (txt.includes('#EXT-X-STREAM-INF')) {
+    const v = txt.split('\n').map(x => x.trim()).find(x => x && !x.startsWith('#'));
+    if (!v) return null;
+    let vu; try { vu = new URL(v, plUrl).href; } catch (e) { return null; }
+    return altPlaylistSegs(vu);
+  }
+  const segs = txt.split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'))
+    .map(s => { try { return new URL(s, plUrl).href; } catch (e) { return ''; } })
+    .filter(u => u && !/\.m3u8(\?|$)/i.test(u));
+  if (!segs.length) return null;
+  fragLC.altPl.set(plUrl, { segs, ts: Date.now() });
+  return segs;
+}
+/* S4：当前分片在其他线路的同一序号分片顶替。序号对齐以各 playlist 分片列表下标为准；
+   备选线路分片数与当前线路差 >20% 不参与（防错位）；网页型线路只用已缓存的解析结果，不在 loader 里新起嗅探 */
+async function tryFragSwap(context) {
+  if (!DB.optFragSwap || !window.__hls || !detailCtx || !playCtx) return null;
+  const h = window.__hls, frag = context.frag;
+  const det = h.levels && h.levels[frag.level] && h.levels[frag.level].details;
+  if (!det || !det.fragments) return null;
+  const idx = det.fragments.indexOf(frag);
+  if (idx < 0) return null;
+  const total = det.fragments.length;
+  const lines = detailCtx.lines || [];
+  const order = lines.map((l, i) => i).filter(i => i !== detailCtx.lineIdx)
+    .sort((a, b) => lineScoreVal(detailCtx.api, lines[b].from) - lineScoreVal(detailCtx.api, lines[a].from));
+  for (const li of order) {
+    const lep = lines[li].eps[Math.min(playCtx.epIdx, lines[li].eps.length - 1)];
+    if (!lep) continue;
+    let plUrl = lep.url;
+    if (!/\.m3u8(\?|$)/i.test(plUrl)) { plUrl = parseCacheGet(lep.url); if (!plUrl) continue; }
+    const segs = await altPlaylistSegs(plUrl).catch(() => null);
+    if (!segs) continue;
+    if (Math.abs(segs.length - total) / total > 0.2) continue;
+    const altUrl = segs[idx];
+    if (!altUrl || altUrl === context.url) continue;
+    try {
+      const buf = await fragFetchBuf(altUrl, 4000);
+      if (buf && buf.byteLength) { qoeRecord(detailCtx.api, { fragSwaps: 1 }); return buf; }
+    } catch (e) {}
+  }
+  return null;
+}
+const __mcCache = new Map();   /* S6：MediaCapabilities 探测结果缓存（编码签名 -> 是否流畅解码） */
+let __fragLoaderClass = null;
+function getFragLoaderClass() {
+  if (__fragLoaderClass) return __fragLoaderClass;
+  const Base = (typeof window !== 'undefined' && window.Hls && Hls.DefaultConfig) ? Hls.DefaultConfig.loader : null;
+  if (!Base) return null;
+  __fragLoaderClass = class VidFragLoader extends Base {
+    constructor(config) { super(config); this.__net = new Base(config); this.__aborted = false; }
+    destroy() { this.__aborted = true; try { this.__net.destroy(); } catch (e) {} try { super.destroy(); } catch (e) {} }
+    abort() { this.__aborted = true; try { this.__net.abort(); } catch (e) {} try { super.abort(); } catch (e) {} }
+    __serve(data, context, callbacks) {
+      /* 就地改写本 loader 的 stats（frag.stats 引用的是同一对象，不能换对象）：
+         模拟 ~25MB/s 本地处理耗时，避免 0 时长样本污染 ABR 带宽估计 */
+      const now = performance.now(), st = this.stats;
+      const procMs = Math.max(1, data.byteLength / 25000);
+      st.aborted = false; st.loaded = data.byteLength; st.total = data.byteLength; st.chunkCount = 1;
+      st.loading.start = now; st.loading.first = now; st.loading.end = now + 1;
+      st.parsing.start = now; st.parsing.end = now + procMs;
+      st.buffering.start = now; st.buffering.first = now; st.buffering.end = now + 1;
+      callbacks.onSuccess({ url: context.url, data: data.slice(0) }, st, context, undefined);
+    }
+    __copyStats(src, keepRetry) {
+      const d = this.stats, s = src;
+      if (!s) return;
+      d.aborted = !!s.aborted; d.loaded = s.loaded; d.total = s.total; d.chunkCount = s.chunkCount; d.bwEstimate = s.bwEstimate;
+      if (s.loading) { d.loading.start = s.loading.start; d.loading.first = s.loading.first; d.loading.end = s.loading.end; }
+      if (s.parsing) { d.parsing.start = s.parsing.start; d.parsing.end = s.parsing.end; }
+      if (s.buffering) { d.buffering.start = s.buffering.start; d.buffering.first = s.buffering.first; d.buffering.end = s.buffering.end; }
+      d.retry = keepRetry;
+    }
+    load(context, config, callbacks) {
+      const frag = context.frag;
+      /* 1.7.4 的 context：type 恒为 'media-fragment'、rangeStart/rangeEnd 恒为 0（非 null）——
+         只拦截「无 part、无字节范围、sn 为数字」的普通媒体分片；init 段（sn='initSegment'）/LL part/加密字节范围一律放行 */
+      const plain = !DB.optParLoader || !frag || typeof frag.sn !== 'number' || !!context.part || context.rangeStart > 0 || context.rangeEnd > 0;
+      if (plain) {   /* 非媒体分片（init 段/LL part/字节范围）不拦截，走内核默认路径（仅同步 stats，frag.stats 指向本实例） */
+        const keepRetry0 = this.stats ? this.stats.retry : 0;
+        this.__net.load(context, config, {
+          onSuccess: (resp, stats, ctx, nd) => { this.__copyStats(stats, keepRetry0); callbacks.onSuccess(resp, this.stats, ctx, nd); },
+          onError: (err, ctx, nd, stats) => callbacks.onError(err, ctx, nd, stats),
+          onTimeout: (stats, ctx, nd) => callbacks.onTimeout(stats, ctx, nd),
+          onProgress: (stats, ctx, nd, resp) => { if (callbacks.onProgress) callbacks.onProgress(stats, ctx, nd, resp); },
+        });
+        return;
+      }
+      const key = fragKey(context.url, 0, 0);
+      const session = fragLC.session;
+      const hit = fragCacheGet(key);
+      if (hit) { this.__serve(hit, context, callbacks); return; }
+      const inflight = fragLC.inflight.get(key);
+      if (inflight) {
+        inflight.then(buf => { if (!this.__aborted && session === fragLC.session) this.__serve(buf, context, callbacks); },
+          () => { if (!this.__aborted) this.__netLoad(context, config, callbacks, key); });
+        return;
+      }
+      this.__netLoad(context, config, callbacks, key);
+    }
+    __netLoad(context, config, callbacks, key) {
+      let settled = false, superseded = false, swapTried = false, timer = 0;
+      const keepRetry = this.stats ? this.stats.retry : 0;
+      const serveSwap = buf => { settled = true; clearTimeout(timer); fragCachePut(key, buf); this.__serve(buf, context, callbacks); };
+      const attemptSwap = fallback => {
+        if (swapTried || !DB.optFragSwap) { fallback(); return; }
+        swapTried = true;
+        tryFragSwap(context).then(buf => {
+          if (this.__aborted || settled) return;
+          if (buf) serveSwap(buf); else fallback();
+        }).catch(() => { if (!this.__aborted && !settled) fallback(); });
+      };
+      const wrapped = {
+        onSuccess: (resp, stats, ctx, nd) => {
+          if (settled || superseded || this.__aborted) return;
+          settled = true; clearTimeout(timer);
+          this.__copyStats(stats, keepRetry);
+          if (resp && resp.data) fragCachePut(key, resp.data);
+          callbacks.onSuccess(resp, this.stats, ctx, nd);
+        },
+        onError: (err, ctx, nd, stats) => {
+          if (settled || superseded || this.__aborted) return;
+          clearTimeout(timer);
+          attemptSwap(() => { if (!settled) { settled = true; callbacks.onError(err, context, nd, stats); } });
+        },
+        onTimeout: (stats, ctx, nd) => {
+          if (settled || superseded || this.__aborted) return;
+          clearTimeout(timer);
+          attemptSwap(() => { if (!settled) { settled = true; callbacks.onTimeout(stats, context, nd); } });
+        },
+        onProgress: (stats, ctx, nd, resp) => { if (callbacks.onProgress) callbacks.onProgress(stats, ctx, nd, resp); },
+      };
+      /* 看门狗：主请求 5 秒未落定先试分片转移（不等 6s TTFB+重试走完）；转移失败再按超时上报，交 hls 按策略重试 */
+      timer = setTimeout(() => {
+        if (settled || !DB.optFragSwap) return;
+        superseded = true;
+        try { this.__net.abort(); } catch (e) {}
+        attemptSwap(() => { if (!settled) { settled = true; callbacks.onTimeout(this.stats, context, null); } });
+      }, 5000);
+      this.__net.load(context, config, wrapped);
+    }
+  };
+  return __fragLoaderClass;
+}
+/* ---- P1 解析结果持久缓存：网页地址 → 真实流地址，TTL 15 分钟；实播失败立即作废 ---- */
+if (!DB.parseCache) DB.parseCache = {};
+const PARSE_TTL = 15 * 60 * 1000;
+function parseCacheGet(pageUrl) {
+  const c = DB.parseCache[pageUrl];
+  if (!c) return '';
+  if (Date.now() - c.ts > PARSE_TTL) { delete DB.parseCache[pageUrl]; return ''; }
+  return c.url || '';
+}
+function parseCachePut(pageUrl, url) {
+  if (!pageUrl || !url) return;
+  DB.parseCache[pageUrl] = { url, ts: Date.now() };
+  const keys = Object.keys(DB.parseCache);
+  if (keys.length > 200) { for (const k of keys.slice(0, keys.length - 200)) delete DB.parseCache[k]; }
+  saveSoon();
+}
+function parseCacheDel(pageUrl) { if (pageUrl && DB.parseCache[pageUrl]) { delete DB.parseCache[pageUrl]; saveSoon(); } }
+/* ---- 播放偏好（P2/P4/设置精细化共用，全部持久化） ---- */
+if (DB.abrMode == null) DB.abrMode = 'hd';        /* hd=高清优先（默认） smooth=流畅优先 */
+if (DB.bufMode == null) DB.bufMode = 'bal';       /* save=省流 bal=均衡 smooth=流畅 */
+if (DB.preloadNext == null) DB.preloadNext = true;
+if (DB.pVolume == null) DB.pVolume = 1;
+if (DB.pBright == null) DB.pBright = 1;
+if (DB.pFit == null) DB.pFit = 'contain';
+/* ---- v0.14.2 卡顿专项开关（S1–S6 每项独立、默认开，出问题可单独关；设置表「卡顿优化」区可切换） ---- */
+if (DB.optHoleFix == null) DB.optHoleFix = true;     /* S2 缺陷流修复：maxBufferHole 放宽到 0.5 */
+if (DB.optPenalty == null) DB.optPenalty = true;     /* S3 卡顿惩罚期（档位/线路，默认 3 分钟） */
+if (DB.optParLoader == null) DB.optParLoader = true; /* S1 分片并行 loader（K=3 预取式） */
+if (DB.optFragSwap == null) DB.optFragSwap = true;   /* S4 分片级故障转移（依赖 S1 拦截层） */
+if (DB.optAdaptBuf == null) DB.optAdaptBuf = true;   /* S5 缓冲水位自适应 + 低水位提前换线 */
+if (DB.optFpsCap == null) DB.optFpsCap = true;       /* S6 掉帧封顶 + 解码能力探测封顶 */
+if (!DB.srcVar) DB.srcVar = {};                      /* S5 每源吞吐变异系数（EWMA 累积：{m:均值, v:方差}） */
+/* ---- P3 预取调度：分片预取并发池，遇 403 自动降并发（聚合 CDN 对高并发敏感） ---- */
+const pfPool = { conc: 8, active: 0, q: [] };
+function pfSeg(url) {
+  return new Promise(res => { pfPool.q.push({ url, res }); pfPump(); });
+}
+function pfPump() {
+  while (pfPool.active < pfPool.conc && pfPool.q.length) {
+    const t = pfPool.q.shift(); pfPool.active++;
+    fetch(t.url).then(r => { if (r.status === 403 && pfPool.conc > 1) pfPool.conc = Math.max(1, pfPool.conc >> 1); t.res(true); })
+      .catch(() => t.res(false))
+      .finally(() => { pfPool.active--; pfPump(); });
+  }
+}
+/* 预连接：只暖给定地址的域名（最多 2 个），进详情页时对当前片当前线路调用 */
+const __pcHosts = new Set();
+function preconnectFor(url) {
+  if (!url) return;
+  let host; try { host = new URL(url).origin; } catch (e) { return; }
+  if (__pcHosts.has(host) || __pcHosts.size >= 2) return;
+  __pcHosts.add(host);
+  for (const rel of ['preconnect', 'dns-prefetch']) {
+    const l = document.createElement('link'); l.rel = rel; l.href = host; if (rel === 'preconnect') l.crossOrigin = 'anonymous';
+    document.head.appendChild(l);
+  }
+}
 const isLockedItem = api => { const s = DB.sources.find(x => x.api === api); return !!s && !(s.core && !s.adult); };
-const favVisible = f => unlocked || !(f.lk !== undefined ? f.lk : isLockedItem(f.api));
-/* 分类里只要有一条锁定收藏，关锁时整类隐藏：标签名本身也不许露出来（2026-12-07 Mane 截图反馈） */
-const favCatHidden = c => !unlocked && DB.favs.some(f => f.cat === c && !favVisible(f));
+/* ---- v0.14.5 锁双区隔离（2026-12-10 Mane 定）：收藏/历史按产生时的锁定状态落区
+   （pub=普通区 / priv=开锁区），两区独立、互不影响——展示、计数、分类、增删都只认当前区，
+   同一部片可在两区各存一份（收藏唯一键 = key + realm）。---- */
+const curRealm = () => unlocked ? 'priv' : 'pub';
+const realmOf = x => (x && x.realm === 'priv') ? 'priv' : 'pub';
+const favVisible = f => realmOf(f) === curRealm() && (unlocked || !(f.lk !== undefined ? f.lk : isLockedItem(f.api)));
+/* 分类表按区分开：DB.favCats=普通区分类，DB.favCatsPriv=开锁区分类；同名分类在两区是两个独立分类 */
+const catsOf = r => { if (r === 'priv') { if (!Array.isArray(DB.favCatsPriv)) DB.favCatsPriv = []; return DB.favCatsPriv; } if (!Array.isArray(DB.favCats)) DB.favCats = []; return DB.favCats; };
+const curCats = () => catsOf(curRealm());
 const apiVisible = api => {
   if (api === 'cctv') return true;
   const s = DB.sources.find(x => x.api === api);
@@ -146,6 +497,30 @@ if (!DB.sv || DB.sv < 11) {
   for (const s of DB.sources) s.core = CORE_APIS.includes(s.api);
   DB.sv = 11; save();
 }
+if (!DB.sv || DB.sv < 12) {
+  DB.filterOpen = false;   // v0.14.3 UI 精简：筛选面板默认收起（一次性复位存量展开状态，之后仍可手动开/关并记忆）
+  DB.sv = 12; save();
+}
+if (!DB.sv || DB.sv < 13) {
+  /* v0.14.5 锁双区隔离存量迁移：旧收藏默认归普通区；本身是锁定来源、或所在分类里含锁定收藏的，
+     整类归开锁区（锁定分类的分类名同步移入开锁区分类表）；旧历史一律归普通区。 */
+  if (!Array.isArray(DB.favs)) DB.favs = [];
+  if (!Array.isArray(DB.hist)) DB.hist = [];
+  if (!Array.isArray(DB.favCats)) DB.favCats = [];
+  if (!Array.isArray(DB.favCatsPriv)) DB.favCatsPriv = [];
+  const migLk = f => (f.lk !== undefined ? !!f.lk : isLockedItem(f.api));
+  const lockedCats = new Set();
+  for (const f of DB.favs) if (f.cat && migLk(f)) lockedCats.add(f.cat);
+  for (const f of DB.favs) if (!f.realm) f.realm = (migLk(f) || (f.cat && lockedCats.has(f.cat))) ? 'priv' : 'pub';
+  const stayPub = [];
+  for (const c of DB.favCats) {
+    if (lockedCats.has(c)) { if (!DB.favCatsPriv.includes(c)) DB.favCatsPriv.push(c); }
+    else stayPub.push(c);
+  }
+  DB.favCats = stayPub;
+  for (const h of DB.hist) if (!h.realm) h.realm = 'pub';
+  DB.sv = 13; save();
+}
 /* 每次启动都补齐新版预置源：sv<5、sv<10 的一次性合并在老用户库上不会再跑，后加的源永远到不了
    老用户手里（2026-12-07 Mane 反馈「解锁后源还是很少」的根因）。用户手动删过的源记 deletedApis，不补回。 */
 if (!Array.isArray(DB.deletedApis)) DB.deletedApis = [];
@@ -153,6 +528,7 @@ for (const p of DEFAULT_SOURCES) if (!DB.sources.some(s => s.api === p.api) && !
 if (!DB.subMode) DB.subMode = 'en';
 if (!DB.engPics) DB.engPics = {};
 if (!Array.isArray(DB.favCats)) DB.favCats = [];
+if (!Array.isArray(DB.favCatsPriv)) DB.favCatsPriv = [];
 if (!DB.bcache) DB.bcache = {};
 if (!DB.listOk) DB.listOk = {};
 if (DB.bwEst == null) DB.bwEst = 0;
@@ -172,6 +548,14 @@ function ensureHls() {
   return __hlsP;
 }
 save();
+
+/* P5 Shaka Player 备胎引擎（Apache-2.0，v4.14.7 官方 compiled 版，本地文件懒加载，不占启动时间） */
+let __shakaP = null;
+function ensureShaka() {
+  if (window.shaka) return Promise.resolve();
+  if (!__shakaP) __shakaP = new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = 'shaka.min.js'; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); });
+  return __shakaP;
+}
 
 /* ---------------- 抓取（原生桥优先，绕 CORS） ---------------- */
 let fetchSeq = 0;
@@ -435,8 +819,8 @@ function showQuickInfo(o) {
     const paint = () => { favBtn.textContent = isFav(o.favKey) ? '已收藏 ★' : '收藏 ☆'; };
     paint();
     favBtn.onclick = () => {
-      if (isFav(o.favKey)) DB.favs = DB.favs.filter(f => f.key !== o.favKey);
-      else DB.favs.unshift({ key: o.favKey, api: o.api, vodId: o.vod.vod_id, name: o.vod.vod_name, pic: o.vod.vod_pic, remarks: o.vod.vod_remarks, lk: isLockedItem(o.api) ? 1 : 0 });
+      if (isFav(o.favKey)) DB.favs = DB.favs.filter(f => !(f.key === o.favKey && realmOf(f) === curRealm()));
+      else DB.favs.unshift({ key: o.favKey, api: o.api, vodId: o.vod.vod_id, name: o.vod.vod_name, pic: o.vod.vod_pic, remarks: o.vod.vod_remarks, lk: isLockedItem(o.api) ? 1 : 0, realm: curRealm() });
       save(); paint();
     };
   } else favBtn.style.display = 'none';
@@ -460,7 +844,7 @@ function _plLoad(img, attempt) {
   return new Promise(res => {
     const url = img.dataset.lz;
     if (!url) return res();
-    const probe = new Image();
+    const probe = new Image(); probe.decoding = 'async';
     let done = false;
     const fin = ok => {
       if (done) return; done = true; clearTimeout(tm);
@@ -489,7 +873,7 @@ function posterCard(item, api, opts) {
   const badge = score > 0 ? `<span class="badge">★ ${score.toFixed(1)}</span>` : '';
   const enBadge = /英语/.test(item.vod_lang || '') ? '<span class="badge en">英语</span>' : '';
   const rm = [item.vod_remarks, item.vod_year].filter(Boolean).join(' · ') || item.type_name || '';
-  c.innerHTML = `<img data-lz="${esc(item.vod_pic || '')}" src="${PLACEHOLDER}" alt="${esc(item.vod_name)}">${badge}${enBadge}<div class="nm">${esc(item.vod_name)}</div><div class="rm">${esc(rm)}</div>`;
+  c.innerHTML = `<img data-lz="${esc(item.vod_pic || '')}" src="${PLACEHOLDER}" alt="${esc(item.vod_name)}" decoding="async">${badge}${enBadge}<div class="nm">${esc(item.vod_name)}</div><div class="rm">${esc(rm)}</div>`;
   watchPoster(c.querySelector('img'));
   c.onclick = () => { if (lpSuppressed()) return; openDetail(api, item.vod_id); };
   c.addEventListener('touchstart', () => { if (api !== 'cctv' && api !== 'eng' && api !== 'offline') getDetail(api, item.vod_id).catch(() => {}); }, { passive: true });
@@ -538,11 +922,12 @@ function posterCard(item, api, opts) {
 function renderHome() {
   homeMode = 'browse';
   const w = $('#view-home'); w.innerHTML = '';
-  if (DB.hist.length) {
-    const h = el('div', 'sect', '继续观看 <span class="more">在「历史」页管理</span>'); w.appendChild(h);
+  const cwHist = DB.hist.filter(h => favVisible(h));
+  if (cwHist.length) {
+    const h = el('div', 'sect', '继续观看'); w.appendChild(h);
     const g = el('div', 'grid');
     const seenNames = new Set();
-    for (const it of DB.hist.filter(h => favVisible(h))) {
+    for (const it of cwHist) {
       if (g.children.length >= 6) break;
       if (seenNames.has(it.name)) continue;   // 同一部剧在不同源看过，继续观看里只显示最近的一条
       seenNames.add(it.name);
@@ -755,11 +1140,107 @@ const playTier = it => {
   if (!lines.length) return 3;
   return lines.some(L => L.eps.some(e => isStreamUrl(e.url))) ? 0 : 1;
 };
+/* ---------------- v0.14.1 搜索排序：含广告沉底 → 不卡顿 → 画质 → 延迟 ----------------
+   验活时顺带探测（只用验活已经拉到的 playlist 文本；媒体清单额外取首分片字节数估算码率）：
+   - 画质键 qkey 用「等效高度」：master 清单读 EXT-X-STREAM-INF 最高档（有 RESOLUTION 用高度，
+     没有按 BANDWIDTH 折算）；媒体清单按首分片估算码率折算。≥1080P/≥4Mbps→1080、720P/≥1.5Mbps→720、
+     480P/≥0.8Mbps→480、其余→360；探不到 = 中性 540（介于 480 与 720 之间，不奖不罚）。
+   - 广告强信号（命中任一即标记，宁漏勿误伤）：#EXT-X-CUE / SCTE-35 / 带 SCTE35 的 #EXT-X-DATERANGE；
+     媒体清单分片出现与主内容不同域名且占比 <40%（典型插片）；分片 URL 含 /ad/、/ads/、advert、guanggao。
+     master 清单不做分片域名分析（多 CDN 变体是正常形态）。
+   探测结果按「源|影片」缓存（probeCache），同一部片重复搜索不重复探测。 */
+const searchProbe = new Map();   /* api -> {qkey, qlabel, ad, ms}：本次验活的探测结果 + 验活耗时（延迟兜底） */
+const probeCache = new Map();    /* api|vodId -> {qkey, qlabel, ad} */
+const Q_NEUTRAL = 540;           /* 画质中性键 */
+const STALL_NEUTRAL = 1200;      /* 卡顿中性键：每次播放平均卡顿 1200ms（无记录/样本不足时取此值） */
+function qualityFromMaster(text) {
+  let best = null;
+  for (const line of String(text).split('\n')) {
+    if (!line.includes('#EXT-X-STREAM-INF')) continue;
+    const rm = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+    const bm = line.match(/BANDWIDTH=(\d+)/i);
+    const h = rm ? +rm[2] : 0, bw = bm ? +bm[1] : 0;
+    const key = h || (bw >= 4e6 ? 1080 : bw >= 1.5e6 ? 720 : bw >= 8e5 ? 480 : 360);
+    if (!best || key > best.key) best = { key, h, bw };
+  }
+  if (!best) return null;
+  return { qkey: best.key, qlabel: best.h ? (best.h >= 2160 ? '4K' : best.h + 'P') : (best.bw >= 4e6 ? '高清' : best.bw >= 1.5e6 ? '标清' : '普清') };
+}
+const AD_URL_KW = /\/(ad|ads)\/|advert|guanggao/i;
+function detectAds(text, plUrl) {
+  if (!text) return false;
+  if (/#EXT-X-CUE/i.test(text) || /SCTE-?35/i.test(text)) return true;
+  if (/#EXT-X-DATERANGE/i.test(text) && /SCTE35|CUE|INTERSTITIAL/i.test(text)) return true;
+  if (/#EXT-X-STREAM-INF/i.test(text)) return false;   /* master 不做分片域名分析 */
+  const segs = String(text).split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'));
+  if (!segs.length) return false;
+  const abs = segs.map(s => { try { return new URL(s, plUrl).href; } catch (e) { return s; } });
+  if (abs.some(u => AD_URL_KW.test(u))) return true;
+  if (abs.length >= 3) {
+    const cnt = {};
+    for (const u of abs) { let h = ''; try { h = new URL(u).host; } catch (e) { } cnt[h] = (cnt[h] || 0) + 1; }
+    const minority = abs.length - Math.max(...Object.values(cnt));
+    if (minority > 0 && minority / abs.length < 0.4) return true;   /* 少数外域分片 = 插片广告典型形态 */
+  }
+  return false;
+}
+async function segBytes(url) {
+  const r = await fetch(url, { headers: { Range: 'bytes=0-0' } });
+  const cr = r.headers.get('content-range');
+  if (cr) { const m = cr.match(/\/(\d+)\s*$/); if (m) return +m[1]; }
+  const buf = await r.arrayBuffer();
+  return buf.byteLength;
+}
+async function qualityFromMedia(text, plUrl) {
+  const lines = String(text).split('\n').map(x => x.trim());
+  let dur = 0, seg = '';
+  for (let i = 0; i < lines.length && !seg; i++) {
+    if (lines[i].startsWith('#EXTINF:')) {
+      dur = parseFloat(lines[i].slice(8)) || 0;
+      for (let j = i + 1; j < lines.length; j++) { if (lines[j] && !lines[j].startsWith('#')) { seg = lines[j]; break; } }
+    }
+  }
+  if (!seg || !dur) return null;
+  let u; try { u = new URL(seg, plUrl).href; } catch (e) { return null; }
+  const bytes = await withTimeout(segBytes(u), 4000).catch(() => 0);
+  if (!bytes) return null;
+  const bps = bytes * 8 / dur;
+  return { qkey: bps >= 4e6 ? 1080 : bps >= 1.5e6 ? 720 : bps >= 8e5 ? 480 : 360, qlabel: bps >= 4e6 ? '高清' : bps >= 1.5e6 ? '标清' : '普清' };
+}
+async function probeForItem(api, vodId, text, plUrl) {
+  const ck = api + '|' + vodId;
+  if (probeCache.has(ck)) return probeCache.get(ck);
+  const ad = detectAds(text, plUrl);
+  let p;
+  if (/#EXT-X-STREAM-INF/i.test(text)) {
+    const q = qualityFromMaster(text);
+    p = { qkey: q ? q.qkey : Q_NEUTRAL, qlabel: q ? q.qlabel : '画质未知', ad };
+  } else {
+    const q = await qualityFromMedia(text, plUrl).catch(() => null);
+    p = { qkey: q ? q.qkey : Q_NEUTRAL, qlabel: q ? q.qlabel : '画质未知', ad };
+  }
+  probeCache.set(ck, p);
+  if (probeCache.size > 60) probeCache.delete(probeCache.keys().next().value);
+  return p;
+}
+/* 卡顿键（越小越不卡）：优先 QoE 的 stallMs/n，其次 srcStat 的 stalls/plays（每次卡顿按 ≈2500ms 折算）；
+   样本 <3 视为无数据、取中性键；有样本时用「+3 个中性伪样本」平滑，避免小样本极端值一次打死/捧顶。
+   标签：键 ≤300 流畅 / ≤1500 一般 / 其余 卡顿多 / 无数据 新源 */
+function stallInfoOf(api) {
+  const lab = key => key <= 300 ? '流畅' : key <= 1500 ? '一般' : '卡顿多';
+  const q = DB.qoe && DB.qoe[api];
+  if (q && q.n >= 3) { const key = ((q.stallMs || 0) + STALL_NEUTRAL * 3) / (q.n + 3); return { key, label: lab(key) }; }
+  const st = DB.srcStat && DB.srcStat[api];
+  if (st && st.plays >= 3) { const key = ((st.stalls || 0) * 2500 + STALL_NEUTRAL * 3) / (st.plays + 3); return { key, label: lab(key) }; }
+  return { key: STALL_NEUTRAL, label: '新源' };
+}
 /* 搜索验活（Mane 定规矩：打不开的源不要展示）：取该源前两条结果逐个验——
    详情拉不到/没有线路 = 打不开；直链线路验播放列表是否真返回 HLS；
    网页线路先验规律拼链，拼不通再验页面本身能否打开（点播时还有应用内解析兜底）。
    任一条验过即算这个源能打开。验过的详情会进缓存，点开时更快。 */
 async function verifySourcePlayable(api, list) {
+  const t0 = performance.now();
+  let probe = null;
   for (const it of list.slice(0, 2)) {
     try {
       const d = await withTimeout(getDetail(api, it.vod_id), 6000);
@@ -771,21 +1252,24 @@ async function verifySourcePlayable(api, list) {
         if (!ep || !ep.url) continue;
         if (isStreamUrl(ep.url)) {
           const t = await withTimeout(fetchText(ep.url), 4000).catch(() => '');
-          if (/#EXTM3U/.test(t)) return true;
+          if (/#EXTM3U/.test(t)) { probe = await probeForItem(api, it.vod_id, t, ep.url); break; }
           continue;
         }
         if (/\/play\/[^/?#]+$/.test(ep.url)) {
           const cand = ep.url.replace(/\/$/, '') + '/index.m3u8';
           const t = await withTimeout(fetchText(cand), 4000).catch(() => '');
-          if (/#EXTM3U/.test(t)) return true;
+          if (/#EXTM3U/.test(t)) { probe = await probeForItem(api, it.vod_id, t, cand); break; }
           continue;
         }
         const pt = await withTimeout(fetchText(ep.url), 4000).catch(() => '');
-        if (pt && /m3u8|player|video/i.test(pt)) return true; /* 播放页里有播放器/流地址痕迹才算能打开（404 错误页不算） */
+        if (pt && /m3u8|player|video/i.test(pt)) { probe = { qkey: Q_NEUTRAL, qlabel: '画质未知', ad: false }; break; } /* 播放页里有播放器/流地址痕迹才算能打开（404 错误页不算）；网页线路无清单可探，画质取中性 */
       }
+      if (probe) break;
     } catch (e) { /* 换下一条结果再验 */ }
   }
-  return false;
+  if (!probe) return false;
+  searchProbe.set(api, { ...probe, ms: Math.round(performance.now() - t0) });   /* 供搜索排序取画质/广告/验活耗时 */
+  return true;
 }
 async function doSearch() {
   const kw = $('#kw').value.trim();
@@ -800,11 +1284,12 @@ async function doSearch() {
   let done = 0, total = 0, slow = 0, dead = 0;
   const upd = () => { prog.textContent = `已搜 ${done}/${all.length} 个源 · 找到 ${total} 条` + (dead ? ` · ${dead} 个源打不开已隐藏` : '') + (slow ? ` · ${slow} 个超时跳过` : '') + (done < all.length ? ' · 搜索中…' : ''); };
   upd();
-  /* 展示顺序（Mane 定）：先逐源验活——打不开的源整组不展示；能打开的按延迟从低到高排。
+  /* 展示顺序（Mane 定）：先逐源验活——打不开的源整组不展示（2026-12-07 规矩不变）；
+     能打开的组之间自 v0.14.1 按新规矩排：含广告沉底 → 不卡顿（历史卡顿键）→ 画质 → 延迟。
      组内条目仍把有直链的排前面。每有新源验完就重排一次，全部搜完时即为最终顺序。 */
   const sections = [];
   const layoutSections = () => {
-    sections.sort((a, b) => a.speed - b.speed);
+    sections.sort((a, b) => (a.ad - b.ad) || (a.stall - b.stall) || (b.qkey - a.qkey) || (a.lat - b.lat) || (a.idx - b.idx));
     for (const x of sections) { prog.before(x.secEl); prog.before(x.gridEl); }
   };
   const runOne = async s => {
@@ -818,10 +1303,15 @@ async function doSearch() {
         if (seq !== searchSeq) return;
         total += list.length;
         const items = list.map(it => ({ it, tier: playTier(it) })).sort((a, b) => a.tier - b.tier);
-        const sec = el('div', 'sect', esc(s.name) + ` <span class="more">${list.length} 条</span>`);
+        /* v0.14.1 排序依据标签：卡顿 · 画质 · 延迟（延迟优先 DB.speed，无则用验活实测耗时兜底），含广告红色标注 */
+        const probe = searchProbe.get(s.api) || { qkey: Q_NEUTRAL, qlabel: '画质未知', ad: false, ms: 1e9 };
+        const sk = stallInfoOf(s.api);
+        const lat = DB.speed[s.api] != null ? DB.speed[s.api] : probe.ms;
+        const tags = (probe.ad ? '<span style="color:#e5484d">含广告</span> · ' : '') + [sk.label, probe.qlabel, Math.round(lat) + 'ms'].join(' · ');
+        const sec = el('div', 'sect', esc(s.name) + ` <span class="more">${tags}</span> <span class="more">${list.length} 条</span>`);
         const g = el('div', 'grid');
         for (const x of items) g.appendChild(posterCard(x.it, s.api));
-        sections.push({ secEl: sec, gridEl: g, speed: DB.speed[s.api] != null ? DB.speed[s.api] : 1e9 });
+        sections.push({ secEl: sec, gridEl: g, ad: probe.ad ? 1 : 0, stall: sk.key, qkey: probe.qkey, lat, idx: sections.length });
         layoutSections();
       }
     } catch (e) { done++; slow++; }
@@ -867,29 +1357,30 @@ function parseLines(vod) {
 /* 起播预热：进详情页就提前拉第一集播放列表和第一个分片，用户点播放时少等一轮网络 */
 function prefetchFirst(lines) {
   const warm = (plUrl, txt, depth) => {
-    const seg = (txt || '').split('\n').map(s => s.trim()).find(s => s && !s.startsWith('#'));
-    if (!seg) return;
-    let u; try { u = new URL(seg, plUrl).href; } catch (e) { return; }
-    if (/\.m3u8(\?|$)/i.test(seg) && depth < 2) fetchText(u).then(t2 => warm(u, t2, depth + 1)).catch(() => {});
-    else if (!/\.m3u8(\?|$)/i.test(seg)) fetch(u, { mode: 'no-cors' }).catch(() => {});
+    const segs = (txt || '').split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'));
+    if (!segs.length) return;
+    let u0; try { u0 = new URL(segs[0], plUrl).href; } catch (e) { return; }
+    if (/\.m3u8(\?|$)/i.test(segs[0]) && depth < 2) { fetchText(u0).then(t2 => warm(u0, t2, depth + 1)).catch(() => {}); return; }
+    for (const seg of segs.slice(0, 3)) { let u; try { u = new URL(seg, plUrl).href; } catch (e) { continue; } if (!/\.m3u8(\?|$)/i.test(seg)) pfSeg(u); }
   };
   // 每条线路的第一集都预热；网页型线路预嗅探真实地址，点播时直接用
   for (const line of (lines || []).slice(0, 4)) {
     const e0 = line.eps && line.eps[0];
     if (!e0) continue;
     if (/\.m3u8(\?|$)/i.test(e0.url)) fetchText(e0.url).then(txt => warm(e0.url, txt, 0)).catch(() => {});
-    else if (!/\.(mp4|mp3|m4a)(\?|$)/i.test(e0.url)) sniffUrlCached(e0.url).catch(() => {});
+    else if (!/\.(mp4|mp3|m4a)(\?|$)/i.test(e0.url)) resolvePageUrl(e0.url).catch(() => {});   /* 走完整解析（嗅探+拼链+落缓存），点播时直接命中缓存 */
   }
 }
 /* 下一集深度预热（学主流平台的「预备下一集」）：清单 → 媒体清单 → 第一个分片都提前拉好，
    自动连播和手动切集都接近秒开 */
 function warmNext(plUrl) {
+  if (DB.preloadNext === false) return;
   const warm = (u, txt, depth) => {
-    const seg = (txt || '').split('\n').map(s => s.trim()).find(s => s && !s.startsWith('#'));
-    if (!seg) return;
-    let abs; try { abs = new URL(seg, u).href; } catch (e) { return; }
-    if (/\.m3u8(\?|$)/i.test(seg) && depth < 2) fetchText(abs).then(t2 => warm(abs, t2, depth + 1)).catch(() => {});
-    else if (!/\.m3u8(\?|$)/i.test(seg)) fetch(abs, { mode: 'no-cors' }).catch(() => {});
+    const segs = (txt || '').split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('#'));
+    if (!segs.length) return;
+    let a0; try { a0 = new URL(segs[0], u).href; } catch (e) { return; }
+    if (/\.m3u8(\?|$)/i.test(segs[0]) && depth < 2) { fetchText(a0).then(t2 => warm(a0, t2, depth + 1)).catch(() => {}); return; }
+    for (const seg of segs.slice(0, 3)) { let abs; try { abs = new URL(seg, u).href; } catch (e) { continue; } if (!/\.m3u8(\?|$)/i.test(seg)) pfSeg(abs); }
   };
   fetchText(plUrl).then(txt => warm(plUrl, txt, 0)).catch(() => {});
 }
@@ -905,12 +1396,14 @@ async function openDetail(api, vodId, autoplay) {
   try {
     const { vod, lines } = await getDetail(api, vodId);
     detailCtx = { api, vod, lines, lineIdx: pickDirectLine(lines), epRange: 0, epRev: false };
+    /* P1 预连接：只暖当前片默认线路首集的域名（最多 2 个），点播放时省一轮建连 */
+    { const L = lines[detailCtx.lineIdx]; const e0 = L && L.eps && L.eps[0]; if (e0) preconnectFor(e0.url); }
     prefetchFirst(lines);
     renderDetail();
     if (autoplay && lines.length) playEpisode(detailCtx.lineIdx, 0);
   } catch (e) { toast('详情加载失败：' + e.message); }
 }
-function isFav(key) { return DB.favs.some(f => f.key === key); }
+function isFav(key) { return DB.favs.some(f => f.key === key && realmOf(f) === curRealm()); }
 function askNewCat(cb, title) {
   const old = $('#catModal'); if (old) old.remove();
   const m = el('div'); m.id = 'catModal';
@@ -931,15 +1424,15 @@ function askNewCat(cb, title) {
 }
 function renderDCat(key) {
   const row = $('#dCatRow'); if (!row) return;
-  const f = DB.favs.find(x => x.key === key);
+  const f = DB.favs.find(x => x.key === key && realmOf(x) === curRealm());
   if (!f) { row.innerHTML = ''; return; }
   row.innerHTML = '<div style="color:var(--mut);font-size:12.5px;margin-bottom:6px">收藏分类（点一下归类）：</div>';
   const chips = el('div', 'chips');
   const mk = (name, val) => { const c = el('div', 'chip' + ((f.cat || '') === val ? ' on' : ''), name); c.onclick = () => { f.cat = val; save(); renderDCat(key); toast(val ? '已归入「' + val + '」' : '已移到未分类'); }; chips.appendChild(c); };
   mk('未分类', '');
-  for (const c of DB.favCats) if (!favCatHidden(c)) mk(c, c);
+  for (const c of curCats()) mk(c, c);
   const add = el('div', 'chip', '＋ 新建');
-  add.onclick = () => askNewCat(name => { if (!DB.favCats.includes(name)) DB.favCats.push(name); f.cat = name; save(); renderDCat(key); });
+  add.onclick = () => askNewCat(name => { if (!curCats().includes(name)) curCats().push(name); f.cat = name; save(); renderDCat(key); });
   chips.appendChild(add);
   row.appendChild(chips);
 }
@@ -950,7 +1443,7 @@ function renderDetail() {
   const { api, vod, lines } = detailCtx;
   const key = api + '|' + vod.vod_id;
   const ov = el('div', 'overlay'); ov.id = 'overlay';
-  const hist = DB.hist.find(h => h.key === key);
+  const hist = DB.hist.find(h => h.key === key && realmOf(h) === curRealm());
   const score = parseFloat(vod.vod_douban_score || vod.vod_score || 0);
   const intro = String(vod.vod_content || '').replace(/<[^>]+>/g, '').trim();
   const curLine = lines[detailCtx.lineIdx] || { eps: [] };
@@ -991,8 +1484,8 @@ function renderDetail() {
   document.body.appendChild(ov);
   $('#dBack').onclick = () => window.__appBack();
   $('#dFav').onclick = () => {
-    if (isFav(key)) { DB.favs = DB.favs.filter(f => f.key !== key); toast('已取消收藏'); }
-    else { DB.favs.unshift({ key, api, vodId: vod.vod_id, name: vod.vod_name, pic: vod.vod_pic, remarks: vod.vod_remarks, lk: isLockedItem(api) ? 1 : 0 }); toast('已收藏'); }
+    if (isFav(key)) { DB.favs = DB.favs.filter(f => !(f.key === key && realmOf(f) === curRealm())); toast('已取消收藏'); }
+    else { DB.favs.unshift({ key, api, vodId: vod.vod_id, name: vod.vod_name, pic: vod.vod_pic, remarks: vod.vod_remarks, lk: isLockedItem(api) ? 1 : 0, realm: curRealm() }); toast('已收藏'); }
     save(); renderDetail();
   };
   renderDCat(key);
@@ -1295,7 +1788,7 @@ function cctvMonths() {
 }
 async function renderCctv() {
   const w = $('#view-cctv'); w.innerHTML = '';
-  w.appendChild(el('div', 'sect', '央视专区 <span class="more">央视网官方点播</span>'));
+  w.appendChild(el('div', 'sect', '央视专区'));
   const chips = el('div', 'chips'); w.appendChild(chips);
   const mkChip = (name, ctid) => {
     const c = el('div', 'chip' + (cctvCol.name === name ? ' on' : ''), name);
@@ -1948,8 +2441,8 @@ function pickFavCatForSel() {
   };
   const mkPick = (label, v) => { const c = el('div', 'chip', label); c.onclick = () => doMove(v); row.appendChild(c); };
   mkPick('未分类', '');
-  for (const c of DB.favCats) if (!favCatHidden(c)) mkPick(c, c);
-  const add = el('div', 'chip', '＋ 新建分类'); add.onclick = () => { m.remove(); askNewCat(name => { if (!DB.favCats.includes(name)) { DB.favCats.push(name); save(); } pickFavCatForSel(); }); };
+  for (const c of curCats()) mkPick(c, c);
+  const add = el('div', 'chip', '＋ 新建分类'); add.onclick = () => { m.remove(); askNewCat(name => { if (!curCats().includes(name)) { curCats().push(name); save(); } pickFavCatForSel(); }); };
   row.appendChild(add);
   card.appendChild(row);
   const cancel = el('button', 'ghost', '取消'); cancel.style.cssText = 'width:100%;margin-top:12px'; cancel.onclick = () => m.remove();
@@ -1960,26 +2453,25 @@ function pickFavCatForSel() {
 
 function renderFavs() {
   const w = $('#view-fav'); w.innerHTML = '';
-  if (favCatFilter !== '__all' && favCatFilter !== '' && !DB.favCats.includes(favCatFilter)) favCatFilter = '__all';
-  if (favCatFilter !== '__all' && favCatFilter !== '' && favCatHidden(favCatFilter)) favCatFilter = '__all';
+  if (favCatFilter !== '__all' && favCatFilter !== '' && !curCats().includes(favCatFilter)) favCatFilter = '__all';
   const vis = DB.favs.filter(f => favVisible(f));
   /* 多选集合只保留当前可见的收藏（锁定后隐藏的自动剔除，绝不误操作） */
-  if (favSelMode) for (const k of [...favSel]) { const f = DB.favs.find(x => x.key === k); if (!f || !favVisible(f)) favSel.delete(k); }
+  if (favSelMode) for (const k of [...favSel]) { const f = DB.favs.find(x => x.key === k && favVisible(x)); if (!f) favSel.delete(k); }
   w.appendChild(el('div', 'sect', '我的收藏（' + vis.length + '）'));
   if (!DB.favs.length) { favSelMode = false; favSel.clear(); w.appendChild(el('div', 'empty', '还没有收藏。在详情页点「收藏」添加')); return; }
   const countFor = v => v === '__all' ? vis.length : v === '' ? vis.filter(f => !f.cat).length : vis.filter(f => f.cat === v).length;
   const row = el('div', 'chips');
   const mk = (label, v) => { const c = el('div', 'chip' + (favCatFilter === v ? ' on' : ''), label + ' ' + countFor(v)); c.onclick = () => { favCatFilter = v; renderFavs(); }; row.appendChild(c); };
   mk('全部', '__all'); mk('未分类', '');
-  for (const c of DB.favCats) if (!favCatHidden(c)) mk(c, c);
+  for (const c of curCats()) mk(c, c);
   const add = el('div', 'chip', '＋ 新建分类');
-  add.onclick = () => askNewCat(name => { if (!DB.favCats.includes(name)) DB.favCats.push(name); favCatFilter = name; save(); renderFavs(); });
+  add.onclick = () => askNewCat(name => { if (!curCats().includes(name)) curCats().push(name); favCatFilter = name; save(); renderFavs(); });
   row.appendChild(add);
   w.appendChild(row);
   if (favCatFilter !== '__all' && favCatFilter !== '' && !favSelMode) {
     const del = el('button', 'ghost', '删除分类「' + favCatFilter + '」（里面的收藏回到未分类）');
     del.style.cssText = 'width:100%;margin-bottom:10px';
-    del.onclick = () => { for (const f of DB.favs) if (f.cat === favCatFilter) f.cat = ''; DB.favCats = DB.favCats.filter(c => c !== favCatFilter); favCatFilter = '__all'; save(); renderFavs(); toast('分类已删除'); };
+    del.onclick = () => { for (const f of DB.favs) if (f.cat === favCatFilter && realmOf(f) === curRealm()) f.cat = ''; const ca = curCats(); const ci = ca.indexOf(favCatFilter); if (ci >= 0) ca.splice(ci, 1); favCatFilter = '__all'; save(); renderFavs(); toast('分类已删除'); };
     w.appendChild(del);
   }
   const list = favCatFilter === '__all' ? vis : favCatFilter === '' ? vis.filter(f => !f.cat) : vis.filter(f => f.cat === favCatFilter);
@@ -2020,16 +2512,17 @@ function renderFavs() {
 }
 function renderHist() {
   const w = $('#view-hist'); w.innerHTML = '';
-  const head = el('div', 'sect', '观看历史（' + DB.hist.length + '）');
+  const vis = DB.hist.filter(h => favVisible(h));   // 标题计数与列表都只算当前区（v0.14.5 双区隔离）
+  const head = el('div', 'sect', '观看历史（' + vis.length + '）');
   w.appendChild(head);
-  if (DB.hist.length) {
+  if (vis.length) {
     const clr = el('button', 'ghost', '清空历史'); clr.style.cssText = 'width:100%;margin-bottom:10px';
-    clr.onclick = () => { DB.hist = []; save(); renderHist(); };
+    clr.onclick = () => { DB.hist = DB.hist.filter(h => realmOf(h) !== curRealm()); save(); renderHist(); };   // 只清当前区，另一区记录不动
     w.appendChild(clr);
   }
-  if (!DB.hist.length) { w.appendChild(el('div', 'empty', '还没有观看记录')); return; }
+  if (!vis.length) { w.appendChild(el('div', 'empty', '还没有观看记录')); return; }
   const g = el('div', 'grid');
-  for (const it of DB.hist.filter(h => favVisible(h))) g.appendChild(posterCard({ vod_id: it.vodId, vod_name: it.name, vod_pic: it.pic, vod_remarks: (it.epName || '') + ' · ' + fmtTime(it.pos) }, it.api));
+  for (const it of vis) g.appendChild(posterCard({ vod_id: it.vodId, vod_name: it.name, vod_pic: it.pic, vod_remarks: (it.epName || '') + ' · ' + fmtTime(it.pos) }, it.api));
   w.appendChild(g);
 }
 function fmtTime(s) { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60; return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(ss).padStart(2, '0'); }
@@ -2110,7 +2603,7 @@ async function testAllSpeeds(onDone) {
    下载记录会带过去，导入后在「离线」里点「重下」即可重新下载到本机。 */
 function buildExport() {
   return { app: 'vidlib', version: 1, exportedAt: new Date().toISOString(),
-    data: { sources: DB.sources, favs: DB.favs, favCats: DB.favCats, hist: DB.hist, dlFolders: DB.dlFolders,
+    data: { sources: DB.sources, favs: DB.favs, favCats: DB.favCats, favCatsPriv: DB.favCatsPriv || [], hist: DB.hist, dlFolders: DB.dlFolders,
       downloads: DB.downloads, skipIntro: DB.skipIntro, defSpeed: DB.defSpeed } };
 }
 function applyImport(obj) {
@@ -2122,17 +2615,25 @@ function applyImport(obj) {
     const old = DB.sources.find(x => x.api === s.api);
     if (old) Object.assign(old, s); else { DB.sources.push(s); n.src++; }
   }
-  if (Array.isArray(d.favCats)) for (const c of d.favCats) if (c && !DB.favCats.includes(c)) DB.favCats.push(c);
+  if (!Array.isArray(DB.favCatsPriv)) DB.favCatsPriv = [];
+  /* 旧备份没有 realm 与分区分类表：按启动迁移同一规则给导入收藏定区——
+     含锁定收藏的分类名进开锁区分类表，其余进普通区分类表（新备份带 favCatsPriv 的直接合并） */
+  const impLkCats = new Set();
+  if (Array.isArray(d.favs)) for (const f of d.favs) if (f && f.cat && (f.lk !== undefined ? !!f.lk : isLockedItem(f.api))) impLkCats.add(f.cat);
+  if (Array.isArray(d.favCats)) for (const c of d.favCats) { if (!c) continue; const tgt = impLkCats.has(c) ? DB.favCatsPriv : DB.favCats; if (!tgt.includes(c)) tgt.push(c); }
+  if (Array.isArray(d.favCatsPriv)) for (const c of d.favCatsPriv) if (c && !DB.favCatsPriv.includes(c)) DB.favCatsPriv.push(c);
   if (Array.isArray(d.dlFolders)) for (const c of d.dlFolders) if (c && !DB.dlFolders.includes(c)) DB.dlFolders.push(c);
   if (Array.isArray(d.favs)) for (const f of d.favs) {
     if (!f || !f.key) continue;
-    const old = DB.favs.find(x => x.key === f.key);
+    if (!f.realm) f.realm = ((f.lk !== undefined ? !!f.lk : isLockedItem(f.api)) || (f.cat && (impLkCats.has(f.cat) || DB.favCatsPriv.includes(f.cat)))) ? 'priv' : 'pub';
+    const old = DB.favs.find(x => x.key === f.key && realmOf(x) === realmOf(f));   // 同片两区各一份，按 key+realm 合并
     if (old) Object.assign(old, f); else { DB.favs.push(f); n.fav++; }
   }
   if (Array.isArray(d.hist)) {
     for (const h of d.hist) {
       if (!h || !h.key) continue;
-      const old = DB.hist.find(x => x.key === h.key);
+      if (!h.realm) h.realm = 'pub';
+      const old = DB.hist.find(x => x.key === h.key && realmOf(x) === realmOf(h));
       if (old) { if ((h.ts || 0) > (old.ts || 0)) Object.assign(old, h); }
       else { DB.hist.push(h); n.hist++; }
     }
@@ -2161,7 +2662,7 @@ function renderSrcMgr() {
     lk.onclick = () => {
       if (unlocked) { unlocked = false; toast('已锁定');
         if (detailCtx && detailCtx.api !== 'cctv' && isLockedItem(detailCtx.api)) { const ov = $('#overlay'); if (ov) ov.remove(); const pl = $('#player'); if (pl) pl.remove(); if (window.__appBack) {} detailCtx = null; }
-        renderSrcMgr(); renderSrcChips(); renderHome(); return; }
+        renderSrcMgr(); renderSrcChips(); renderFavs(); renderHist(); renderHome(); return; }
       askPassword();
     };
     head.appendChild(lk); w.appendChild(head);
@@ -2216,6 +2717,32 @@ function renderSrcMgr() {
     };
     bk.appendChild(exp); bk.appendChild(imp); w.appendChild(bk);
     w.appendChild(el('div', '', '<div style="color:var(--mut);font-size:12.5px;line-height:1.6;margin-top:6px">数据只存本机，软件删了记录就没了。导出一个备份文件存好，换设备/重装后导入这个文件，源、收藏、历史、设置、下载清单一键恢复；电脑、安卓、iOS 三端的备份文件互相通用。</div>'));
+  }
+  /* P0 播放数据小结（本地 QoE 聚合，只读；数据只存本机不上传） */
+  {
+    const qall = Object.entries(DB.qoe || {});
+    const box = el('div');
+    if (!qall.length) {
+      box.innerHTML = '<div class="sect">播放数据</div><div style="color:var(--mut);font-size:12.5px;line-height:1.6">还没有播放记录。播几集之后这里会显示各源的平均起播时间、解析耗时和卡顿情况，用来判断哪个源最稳。</div>';
+    } else {
+      let tn = 0, tt = 0, tp = 0, tpn = 0, ts = 0, tsm = 0, tf = 0, tsw = 0, tc = 0, tfs = 0, tes = 0, trp = 0;
+      const rows = qall.map(([api, q]) => {
+        tn += q.n; tt += q.ttfp; tp += q.parse; tpn += q.parseN; ts += q.stalls; tsm += q.stallMs; tf += q.fails; tsw += q.swaps;
+        tc += q.cStalls || 0; tfs += q.fragSwaps || 0; tes += q.earlySwaps || 0; trp += q.repStalls || 0;
+        const nm = (DB.sources.find(x => x.api === api) || {}).name || api;
+        return { nm, n: q.n, ttfp: q.n ? Math.round(q.ttfp / Math.max(1, q.n)) : 0, parse: q.parseN ? Math.round(q.parse / q.parseN) : -1, stalls: q.stalls, fails: q.fails };
+      }).sort((a, b) => b.ttfp - a.ttfp).slice(0, 5);
+      const avg = tn ? Math.round(tt / tn) : 0;
+      const rowsHtml = rows.map(r => `<div style="display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);font-size:12.5px"><span>${esc(r.nm)}</span><span style="color:var(--mut)">起播 ${r.ttfp}ms${r.parse >= 0 ? ' · 解析 ' + r.parse + 'ms' : ''} · 卡顿 ${r.stalls} 次 · 失败 ${r.fails}</span></div>`).join('');
+      box.innerHTML = `<div class="sect">播放数据（本机统计）</div>
+        <div style="color:var(--mut);font-size:12.5px;line-height:1.7">共播放 ${tn} 次 · 平均起播 ${avg}ms${tpn ? ' · 平均解析 ' + Math.round(tp / tpn) + 'ms' : ''} · 卡顿 ${ts} 次（共 ${Math.round(tsm / 1000)} 秒） · 起播失败 ${tf} 次 · 自动换线 ${tsw} 次<br>卡顿专项：缺陷流卡顿 ${tc} 次 · 重复卡顿 ${trp} 次 · 分片级换源 ${tfs} 次 · 低水位提前换线 ${tes} 次</div>
+        <div style="margin-top:6px">${rowsHtml}</div>
+        <div style="color:var(--mut);font-size:12px;margin-top:6px">起播最慢的 5 个源如上。数据只存本机、只用来给线路打分选线，不上传。</div>`;
+      const clr = el('button', 'ghost', '清除播放数据'); clr.style.cssText = 'width:100%;margin:8px 0 4px';
+      clr.onclick = () => { DB.qoe = {}; DB.lineStat = {}; save(); renderSrcMgr(); toast('播放数据已清除'); };
+      box.appendChild(clr);
+    }
+    w.appendChild(box);
   }
   const opt = el('button', '', '🚀 一键优化（测速 + 最快排最前）'); opt.id = 'optBtn'; opt.style.cssText = 'width:100%;margin:8px 0 0';
   opt.onclick = async () => {
@@ -2340,14 +2867,71 @@ const pickDirectLine = lines => {
 /* 解析网页型播放地址：先嗅探；/play/<id> 型页面额外并行试拼 /index.m3u8（部分源站的固定规律），
    校验返回内容确为 HLS 列表才采用，两路竞速取先到的真地址 */
 async function resolvePageUrl(pageUrl) {
+  const hit = parseCacheGet(pageUrl);          /* P1：15 分钟内解析过同一页直接用，零请求 */
+  if (hit) return hit;
   const sniffP = sniffUrlCached(pageUrl);
   if (/\/play\/[^/?#]+$/.test(pageUrl)) {
     const cand = pageUrl.replace(/\/$/, '') + '/index.m3u8';
     const pat = (async () => { try { const t = await withTimeout(fetchText(cand), 4500); return /#EXTM3U/.test(t) ? cand : ''; } catch { return ''; } })();
-    const r = await Promise.race([pat, sniffP]);
-    if (r) return r;
+    /* 取先到的「非空」结果：旧写法用 Promise.race，谁先返回谁赢——嗅探先回空串会把随后拼链成功的结果丢掉 */
+    const r = await new Promise(res => {
+      let left = 2, done = false;
+      const chk = v => { if (done) return; if (v) { done = true; res(v); } else if (--left === 0) res(''); };
+      pat.then(chk, () => chk('')); sniffP.then(chk, () => chk(''));
+    });
+    if (r) { parseCachePut(pageUrl, r); return r; }
+    return '';
   }
-  return sniffP;
+  const r2 = await sniffP;
+  if (r2 && isStreamUrl(r2)) parseCachePut(pageUrl, r2);
+  return r2;
+}
+/* P2/P4 播放参数包：起播策略（ABR 两档）× 缓冲档位（三档）组合生成 hls.js 配置。
+   - 带宽校准用 testBandwidth（与 startLevel 二选一，不叠加）；初始估计取本机历史实测（DB.bwEst/源实测），无历史保守 4Mbps。
+   - 快速失败：分片超时 6s、最多重试 1 次——坏线路十几秒内判死交给自动换线，不在一条死线上耗（旧默认最坏一分钟量级）。 */
+function hlsConfig() {
+  const buf = {
+    save: { maxBufferLength: 30, maxBufferSize: 60 * 1000 * 1000, backBufferLength: 30 },
+    bal: { maxBufferLength: 60, maxBufferSize: 80 * 1000 * 1000, backBufferLength: 45 },
+    smooth: { maxBufferLength: 90, maxBufferSize: 100 * 1000 * 1000, backBufferLength: 60 },
+  }[DB.bufMode] || { maxBufferLength: 60, maxBufferSize: 80 * 1000 * 1000, backBufferLength: 45 };
+  const abr = DB.abrMode === 'smooth'
+    ? { capLevelToPlayerSize: true, abrBandWidthFactor: 0.85, abrBandWidthUpFactor: 0.6, abrEwmaFastVoD: 2, abrEwmaSlowVoD: 9 }
+    : { capLevelToPlayerSize: false, abrBandWidthFactor: 0.9, abrBandWidthUpFactor: 0.8, abrEwmaFastVoD: 3, abrEwmaSlowVoD: 8 };
+  /* S5 缓冲水位自适应：按当前源实测吞吐的变异系数（FRAG_LOADED 采样、EWMA 累积在 DB.srcVar）放大前向缓冲目标——
+     抖动越大水位越高；只在三档既有范围（30–90s）内浮动，不突破 maxBufferSize；无采样数据时用档位原值 */
+  let bufLen = buf.maxBufferLength;
+  if (DB.optAdaptBuf && detailCtx && DB.srcVar[detailCtx.api]) {
+    const sv = DB.srcVar[detailCtx.api];
+    if (sv && sv.m > 0) {
+      const cv = Math.sqrt(Math.max(0, sv.v)) / sv.m;
+      if (cv > 0.8) bufLen = Math.min(90, Math.round(bufLen * 1.5));
+      else if (cv > 0.5) bufLen = Math.min(90, Math.round(bufLen * 1.25));
+    }
+  }
+  return Object.assign({}, buf, abr, {
+    maxBufferLength: bufLen,
+    maxMaxBufferLength: 600, startLevel: -1, testBandwidth: true, startFragPrefetch: true,
+    abrEwmaDefaultEstimate: (detailCtx && DB.srcStat[detailCtx.api] && DB.srcStat[detailCtx.api].bw) || DB.bwEst || 4000000,
+    fragLoadingMaxRetry: 1, fragLoadingTimeOut: 6000, fragLoadingRetryDelay: 500,
+    manifestLoadingMaxRetry: 2, manifestLoadingTimeOut: 6000, levelLoadingTimeOut: 6000, levelLoadingMaxRetry: 2,
+    maxStarvationDelay: 4, nudgeMaxRetry: 5,
+    /* S2（hls.js 1.7.4）：缺陷流接缝空洞容忍 0.1→0.5，播放头不再被亚秒空洞钉死（开关 optHoleFix）；
+       1.7.x 的 append 无进展自愈（BUFFER_APPEND_NO_PROGRESS/坏片标 gap）是内核内建行为、无配置项，升级即得。
+       注意：1.7.4 起旧 *LoadingTimeOut/*LoadingMaxRetry 键已无代码读取（仅保留给 qa/兼容），
+       快速失败改由 LoadPolicy 承载——分片 TTFB 6s/整载 20s、超时与错误各最多重试 1 次，坏线路十几秒内判死 */
+    maxBufferHole: DB.optHoleFix ? 0.5 : 0.1,
+    /* S3：官方惩罚过期旋钮（1.7.4 error-controller/abr-controller 共用）：出错档位被罚下后 3 分钟自动重新参选，
+       避免「罚下档位因永不被选中而永不洗清」的死锁；0=关闭惩罚过期（回到 1.7 默认行为） */
+    errorPenaltyExpireMs: DB.optPenalty ? PEN_MS : 0,
+    /* S1：分片并行 loader（fLoader 只管 fragment；playlist/key 仍走内核默认 loader）。Hls 未加载时（如设置页试算）自动缺省 */
+    fLoader: DB.optParLoader ? (getFragLoaderClass() || undefined) : undefined,
+    /* S6：掉帧封顶——5 秒窗口掉帧比超 20% 自动把档位封顶到更低一档（hls.js 一等配置，此前未开） */
+    capLevelOnFPSDrop: !!DB.optFpsCap,
+    fragLoadPolicy: { default: { maxTimeToFirstByteMs: 6000, maxLoadTimeMs: 20000, timeoutRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 500 }, errorRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1000 } } },
+    playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 6000, maxLoadTimeMs: 20000, timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 }, errorRetry: { maxNumRetry: 2, retryDelayMs: 1000, maxRetryDelayMs: 8000 } } },
+    manifestLoadPolicy: { default: { maxTimeToFirstByteMs: 6000, maxLoadTimeMs: 20000, timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 }, errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 } } },
+  });
 }
 async function playEpisode(lineIdx, epIdx, startPos) {
   const { api, vod, lines } = detailCtx;
@@ -2356,40 +2940,49 @@ async function playEpisode(lineIdx, epIdx, startPos) {
   detailCtx.lineIdx = lineIdx;
   closePlayer();
   playCtx = { api, vod, lineIdx, epIdx, ep };
+  playCtx.qoe = { t0: performance.now(), parse: -1, mani: 0, frag: 0, sent: false, pageUrl: isStreamUrl(ep.url) ? '' : ep.url };
   if (!isStreamUrl(ep.url)) {
     toast('正在解析播放地址…');
-    /* 1) 同一集在其他线路有直链就直接用：多数源第二条线路就是直链，零等待、免嗅探 */
-    let switched = false;
-    for (let li = 0; li < lines.length && !switched; li++) {
-      if (li === lineIdx || !lines[li].eps.length) continue;
+    /* P1 解析竞速（借 TVBox/FongMi「多解析并行竞速、首个可用者胜」算法思想，自研实现）：
+       直链候选零等待优先（当前线路优先、其余按线路评分）；全是网页型则多线路并行解析，
+       单路 5 秒超时，首个拿到真地址的线路胜出，其余结果只记评分不阻塞 */
+    const cands = [];
+    for (let li = 0; li < lines.length; li++) {
+      if (!lines[li].eps.length) continue;
       const ai = Math.min(epIdx, lines[li].eps.length - 1);
-      const alt = lines[li].eps[ai];
-      if (alt && isStreamUrl(alt.url)) {
-        lineIdx = li; epIdx = ai; line = lines[li]; ep = { ...alt };
-        detailCtx.lineIdx = li; playCtx.lineIdx = li; playCtx.epIdx = ai; playCtx.ep = ep;
-        toast('已自动切到直链线路「' + line.from + '」'); switched = true;
-      }
+      const e = lines[li].eps[ai]; if (e) cands.push({ li, ai, ep: e });
     }
-    if (!switched) {
-      /* 2) 本线路解析（规律拼接与嗅探竞速） */
-      const real = await resolvePageUrl(ep.url);
-      if (real && isStreamUrl(real)) { ep = { ...ep, url: real }; playCtx.ep = ep; }
-      else {
-        /* 3) 铁律：播放永远在 App 内，解析失败绝不跳浏览器。
-           其他线路逐条解析兜底，全失败就留在详情页提示。 */
-        let ok = false;
-        for (let li = 0; li < lines.length && !ok; li++) {
-          if (li === lineIdx || !lines[li].eps.length) continue;
-          const ai = Math.min(epIdx, lines[li].eps.length - 1);
-          const alt = lines[li].eps[ai]; if (!alt) continue;
-          toast('本线路解析失败，自动换「' + lines[li].from + '」线路…');
-          if (isStreamUrl(alt.url)) { ep = { ...alt }; ok = true; }
-          else { const r2 = await resolvePageUrl(alt.url); if (r2 && isStreamUrl(r2)) { ep = { ...alt, url: r2 }; ok = true; } }
-          if (ok) { lineIdx = li; epIdx = ai; line = lines[li]; detailCtx.lineIdx = li; playCtx.lineIdx = li; playCtx.epIdx = ai; playCtx.ep = ep; }
-        }
-        if (!ok) { toast('解析失败：所有线路都没拿到播放地址，可点「换个源看这部」或稍后再试'); return; }
-      }
+    const directs = cands.filter(c => isStreamUrl(c.ep.url))
+      .sort((a, b) => ((b.li === lineIdx) - (a.li === lineIdx)) || (lineScoreVal(api, lines[b.li].from) - lineScoreVal(api, lines[a.li].from)));
+    let won = null;
+    if (directs.length) {
+      won = directs[0];
+      if (won.li !== lineIdx) toast('已自动切到直链线路「' + lines[won.li].from + '」');
+    } else {
+      /* 竞速带优先级：当前线路 > 线路评分高者 > 其余；按名次错峰 100ms 启动，
+         避免多条线路同为缓存命中时「谁先注册谁赢」抢掉当前线路（实测踩过：同 tick 完成时数组顺序说了算） */
+      const ranked = [...cands].sort((a, b) => ((b.li === lineIdx) - (a.li === lineIdx)) || (lineScoreVal(api, lines[b.li].from) - lineScoreVal(api, lines[a.li].from)));
+      won = await new Promise(resRace => {
+        let pending = ranked.length, done = false;
+        if (!pending) return resRace(null);
+        ranked.forEach((c, rank) => {
+          setTimeout(() => {
+            if (done) { pending--; return; }
+            const t0 = performance.now();
+            withTimeout(resolvePageUrl(c.ep.url), 5000).then(r => {
+              const ms = performance.now() - t0;
+              if (r && isStreamUrl(r)) { lineResolved(api, lines[c.li].from, ms, true); if (!done) { done = true; resRace({ li: c.li, ai: c.ai, ep: { ...c.ep, url: r } }); } }
+              else { lineResolved(api, lines[c.li].from, ms, false); if (--pending === 0 && !done) resRace(null); }
+            }).catch(() => { lineResolved(api, lines[c.li].from, performance.now() - t0, false); if (--pending === 0 && !done) resRace(null); });
+          }, rank * 100);
+        });
+      });
+      if (won && won.li !== lineIdx) toast('已自动切到解析最快的线路「' + lines[won.li].from + '」');
     }
+    if (!won) { toast('解析失败：所有线路都没拿到播放地址，可点「换个源看这部」或稍后再试'); if (playCtx.qoe) { playCtx.qoe.fail = 1; qoeRecord(api, { parse: performance.now() - playCtx.qoe.t0, fail: 1 }); } return; }
+    lineIdx = won.li; epIdx = won.ai; line = lines[lineIdx]; ep = won.ep;
+    detailCtx.lineIdx = lineIdx; playCtx.lineIdx = lineIdx; playCtx.epIdx = epIdx; playCtx.ep = ep;
+    if (playCtx.qoe) playCtx.qoe.parse = performance.now() - playCtx.qoe.t0;
   }
   const wrap = el('div'); wrap.id = 'playerWrap';
   wrap.innerHTML = `
@@ -2419,42 +3012,196 @@ async function playEpisode(lineIdx, epIdx, startPos) {
     </div>`;
   document.body.appendChild(wrap);
   const vid = $('#vid');
+  vid.volume = DB.pVolume;
+  if (DB.pBright !== 1) vid.style.filter = 'brightness(' + DB.pBright + ')';
+  vid.style.objectFit = DB.pFit || 'contain';
   if (window.AndroidBridge && AndroidBridge.keepScreen) AndroidBridge.keepScreen(true);
   /* 播放健康统计 + 致命错误自动换线路（只向前换，不来回跳） */
-  let playedOnce = false, foDone = false;
+  let playedOnce = false, foN = 0;
+  /* S3 档位惩罚 + S6 解码封顶共用 autoLevelCapping：penCap（惩罚）与 mcCap（解码能力）取更严的一个，互不覆盖 */
+  let penTimer = null, penCap = -1, mcCap = -1;
+  const applyCaps = () => {
+    if (!hls) return;
+    const caps = [penCap, mcCap].filter(c => c >= 0);
+    try { hls.autoLevelCapping = caps.length ? Math.min.apply(null, caps) : -1; } catch (e) {}
+  };
+  /* S3 档位惩罚：当前档刚引发明显卡顿时，临时把自动档位封顶到它的下一档，PEN_MS 后自动恢复（用户手选档不干预） */
+  const applyLevelPenalty = () => {
+    if (!DB.optPenalty || !hls || window.__qManual || !hls.levels || hls.levels.length < 2) return;
+    const lv = hls.currentLevel;
+    if (lv == null || lv <= 0) return;
+    penCap = (penCap >= 0) ? Math.min(penCap, lv - 1) : lv - 1;
+    applyCaps();
+    const myHls = hls;
+    clearTimeout(penTimer);
+    penTimer = setTimeout(() => { if (hls === myHls) { penCap = -1; applyCaps(); } }, PEN_MS);
+  };
   const failover = () => {
-    if (foDone || !detailCtx || lineIdx + 1 >= detailCtx.lines.length) return false;
-    foDone = true;
+    if (foN >= 2 || !detailCtx || lineIdx + 1 >= detailCtx.lines.length) return false;
+    foN++;
+    if (penalizeLine(api, line.from)) qoeRecord(api, { pen: 1 });   /* S3：被弃线路进惩罚期 */
+    if (playCtx && playCtx.qoe && playCtx.qoe.pageUrl) parseCacheDel(playCtx.qoe.pageUrl);  /* 实播失败：缓存的解析结果立即作废 */
+    qoeRecord(api, { swaps: 1 });
     toast('这条线路不畅，已自动切换下一条');
     playEpisode(lineIdx + 1, Math.min(epIdx, detailCtx.lines[lineIdx + 1].eps.length - 1), vid.currentTime || 0);
     return true;
   };
+  /* P5 双引擎故障转移：hls.js 对本集彻底失败（无线路可换/换源用尽）时，用 Shaka 对同一地址再试一次。
+     两套引擎的清单解析与容错实现不同，疑难清单常一家能播一家不能。每集只试一次，保进度续播。 */
+  let shakaTried = false;
+  window.__tryShakaBackup = () => {
+    if (shakaTried || !/\.m3u8(\?|$)/i.test(ep.url)) return false;
+    shakaTried = true;
+    const pos = (vid.currentTime || startPos || 0);
+    const myEp = ep;
+    (async () => {
+      try {
+        await ensureShaka();
+        if (!playCtx || playCtx.ep !== myEp) return;   /* 用户已切集/退出，作废 */
+        if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
+        shaka.polyfill.installAll();
+        if (!shaka.Player.isBrowserSupported()) throw new Error('shaka unsupported');
+        const player = new shaka.Player();
+        window.__shakaCleanup = () => { try { player.destroy(); } catch (e) {} };
+        await player.attach(vid);
+        player.configure({ streaming: { bufferingGoal: 30, rebufferingGoal: 2, bufferBehind: 30 } });
+        await player.load(myEp.url, pos > 3 ? pos : 0);
+        vid.play().catch(() => {});
+        qoeRecord(api, { shaka: 1 });
+        toast('已切换备用引擎继续播放');
+      } catch (e) {
+        if (window.__shakaCleanup) { window.__shakaCleanup(); window.__shakaCleanup = null; }
+        if (playCtx && playCtx.ep === myEp) toast('播放出错，可试试换线路');
+      }
+    })();
+    return true;
+  };
   vid.addEventListener('playing', () => {
+    if (playCtx && playCtx.qoe && stallStart) {
+      const d = Date.now() - stallStart; stallStart = 0;
+      if (d > 300) {
+        const now = Date.now();
+        const rec = { stalls: 1, stallMs: d, cStalls: stallIsC ? 1 : 0 };
+        if (lastStallEnd && now - lastStallEnd <= 180000) rec.repStalls = 1;   /* S3 验收口径：卡顿后 180s 内再卡顿 */
+        lastStallEnd = now;
+        qoeRecord(api, rec);
+        if (d > 1000 && DB.optPenalty) { applyLevelPenalty(); if (penalizeLine(api, line.from)) qoeRecord(api, { pen: 1 }); }
+      }
+      stallIsC = false;
+    }
     if (playedOnce) return;
     playedOnce = true;
+    if (playCtx && playCtx.qoe && !playCtx.qoe.sent) {
+      playCtx.qoe.sent = true;
+      const q = playCtx.qoe;
+      qoeRecord(api, { ttfp: performance.now() - q.t0, parse: q.parse >= 0 ? q.parse : null, mani: q.mani, frag: q.frag });
+    }
     if (api.startsWith('http')) { const st = statFor(api); st.plays++; if (DB.bwEst) st.bw = DB.bwEst; save(); }
   });
+  let stallStart = 0; const stallLog = [];
+  let lastStallEnd = 0;   /* S3：上次卡顿结束时刻（算 180s 内重复卡顿用） */
+  let lastFragLoadedTs = Date.now(), lastEarlySwap = 0;   /* S5：最近分片落定时刻 / 上次提前换线时刻 */
+  let stallIsC = false;   /* S2 卡顿分类：本次卡顿起始瞬间，前方有被空洞隔开的已缓冲数据（或同段内还有 >2s 数据）→ C 类（缺陷流），与网络无关 */
   { let lastStall = 0;
     vid.addEventListener('waiting', () => {
       const now = Date.now();
+      if (!stallStart) {
+        stallStart = now;
+        try {
+          const ct = vid.currentTime; let gapAhead = false, aheadHere = 0;
+          for (let i = 0; i < vid.buffered.length; i++) {
+            const s = vid.buffered.start(i), e = vid.buffered.end(i);
+            if (s > ct + 0.05 && e > s) gapAhead = true;
+            if (s <= ct && e > ct) aheadHere = e - ct;
+          }
+          stallIsC = gapAhead || aheadHere > 2;
+        } catch (e) { stallIsC = false; }
+      }
+      if (playedOnce) { stallLog.push(now); while (stallLog.length && now - stallLog[0] > 60000) stallLog.shift(); }
       if (playedOnce && api.startsWith('http') && now - lastStall > 4000) { lastStall = now; statFor(api).stalls++; save(); }
     }); }
+  /* P3 卡顿自动换源：单次卡死 >12 秒、或 60 秒内卡顿 ≥3 次 → 换下一线路保进度续播（有冷却，不来回横跳） */
+  window.__stallTimer = setInterval(() => {
+    if (!playedOnce || vid.paused || vid.ended || !detailCtx) return;
+    const now = Date.now();
+    if (now - (playCtx && playCtx.qoe ? playCtx.qoe.t0 : 0) < 15000) return;
+    /* S5 低水位提前换线：前方缓冲 <6s 且最近 5 秒没有任何分片落定（当前片明显慢）→ 提前换线，不等 12 秒看门狗（20 秒冷却防横跳） */
+    if (DB.optAdaptBuf && !vid.seeking && now - lastEarlySwap > 20000 && now - lastFragLoadedTs > 5000) {
+      let ahead = 1e9;
+      try { ahead = 0; for (let i = 0; i < vid.buffered.length; i++) { if (vid.buffered.start(i) <= vid.currentTime && vid.currentTime <= vid.buffered.end(i)) { ahead = vid.buffered.end(i) - vid.currentTime; break; } } } catch (e) {}
+      if (ahead < 6) { lastEarlySwap = now; if (failover()) { qoeRecord(api, { earlySwaps: 1 }); return; } }
+    }
+    const stuck = stallStart && (now - stallStart > 12000);
+    const burst = stallLog.length >= 3;
+    if (stuck || burst) { stallStart = 0; stallLog.length = 0; if (!failover()) { /* 无下一线路可换时退回 Shaka 备胎（P5） */ if (window.__tryShakaBackup) window.__tryShakaBackup(); } }
+  }, 1000);
   if (ep.url.includes('.m3u8')) { try { await ensureHls(); } catch (e) {} }
   if (ep.url.includes('.m3u8') && window.Hls && Hls.isSupported()) {
-    /* 秒开调优（hls.js 官方 issue #2407 与实测指南的共识）：
-       - 不再强制最高档起播：旧做法把第一片也锁成最大档，慢网要等 10~20 秒；且 currentLevel 一设就锁死整集，网速一抖就卡。
-       - 改 ABR 自适应：testBandwidth 关（不起播测速片）、startFragPrefetch 提前拉第一片、
-         初始带宽估计用上次实测值（DB.bwEst，首次 4Mbps）→ 首片就选接近最高的档，实测后自动升到最高；
-         网速掉下去 ABR 会自动降一档保流畅，再自动升回来。用户在「清晰度」里手选的档仍是锁定。
-       - 分片超时 20s→10s：某个 CDN 节点挂死时不等满 20 秒就重试。 */
-    hls = new Hls({ maxBufferLength: 90, maxMaxBufferLength: 300, maxBufferSize: 100 * 1000 * 1000, backBufferLength: 30, startLevel: -1, testBandwidth: false, startFragPrefetch: true, abrEwmaDefaultEstimate: (DB.srcStat[detailCtx.api] && DB.srcStat[detailCtx.api].bw) || DB.bwEst || 4000000, abrBandWidthFactor: 0.85, abrEwmaFastVoD: 3, abrEwmaSlowVoD: 8, capLevelToPlayerSize: true, fragLoadingMaxRetry: 6, fragLoadingTimeOut: 10000, fragLoadingRetryDelay: 500, manifestLoadingMaxRetry: 3, manifestLoadingTimeOut: 8000, levelLoadingTimeOut: 8000, levelLoadingMaxRetry: 4, maxStarvationDelay: 4, nudgeMaxRetry: 5 });
+    /* 秒开调优：参数全部走 hlsConfig()（起播策略 ABR 两档 × 缓冲档位三档，见其注释）。
+       不强制最高档起播（慢网等不起），ABR 按实测带宽升降档；用户在「清晰度」里手选的档仍是锁定。 */
+    fragSessionReset();   /* S1：新播放会话——上一集/上一线路的分片缓存整体作废，防串台 */
+    hls = new Hls(hlsConfig());
     hls.loadSource(ep.url); hls.attachMedia(vid); window.__hls = hls;
+    /* S6 worker 能力快照（仅环境能力，非存活证明）：transmuxer worker 的存活状态无公开 API 可探（见实施报告），此处只留能力记录供诊断 */
+    window.__workerCap = { worker: (typeof Worker !== 'undefined'), enableWorker: !(hls.config && hls.config.enableWorker === false) };
+    if (DB.optParLoader) {
+      /* S1 预取驱动：每当 hls 开始加载一片，把其后 K 片并行预取进 fragLC 缓存（命中后 loader 零网络交付） */
+      hls.on(Hls.Events.FRAG_LOADING, (ev, data) => {
+        try {
+          const f = data && data.frag;
+          if (!f || typeof f.sn !== 'number') return;
+          const det = hls.levels && hls.levels[f.level] && hls.levels[f.level].details;
+          if (!det || !det.fragments) return;
+          const idx = det.fragments.indexOf(f);
+          if (idx < 0) return;
+          const end = Math.min(det.fragments.length - 1, idx + FRAG_K);
+          for (let j = idx + 1; j <= end; j++) prefetchFrag(det.fragments[j].url);
+        } catch (e) {}
+      });
+    }
     window.__qManual = false;
     if (ep.ted) initSubs(ep.url, vid);
-    hls.on(Hls.Events.FRAG_LOADED, () => { if (hls.bandwidthEstimate > 0) { const bw = Math.round(hls.bandwidthEstimate); if (Math.abs(bw - (DB.bwEst || 0)) > 200000) { DB.bwEst = bw; saveSoon(); } if (api.startsWith('http')) statFor(api).bw = bw; } });
+    hls.on(Hls.Events.FRAG_LOADED, (ev, data) => {
+      lastFragLoadedTs = Date.now();
+      if (playCtx && playCtx.qoe && !playCtx.qoe.frag) playCtx.qoe.frag = performance.now() - playCtx.qoe.t0;
+      if (hls.bandwidthEstimate > 0) { const bw = Math.round(hls.bandwidthEstimate); if (Math.abs(bw - (DB.bwEst || 0)) > 200000) { DB.bwEst = bw; saveSoon(); } if (api.startsWith('http')) statFor(api).bw = bw; }
+      /* S5 吞吐方差采样：单片实测吞吐（≥50ms 且 ≥20KB 的样本才算，滤掉缓存命中与本地噪声），EWMA 累积均值/方差供 hlsConfig 自适应水位 */
+      if (DB.optAdaptBuf && api.startsWith('http') && data && data.frag && data.frag.stats) {
+        const st = data.frag.stats, dur = st.loading.end - st.loading.start;
+        if (dur >= 50 && st.loaded >= 20000) {
+          const x = st.loaded * 8 / (dur / 1000);
+          const sv = DB.srcVar[api] || (DB.srcVar[api] = { m: x, v: 0 });
+          const d = x - sv.m; sv.m += 0.2 * d; sv.v = 0.8 * sv.v + 0.2 * d * d;
+          const keys = Object.keys(DB.srcVar); if (keys.length > 80) delete DB.srcVar[keys[0]];
+          saveSoon();
+        }
+      }
+    });
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (playCtx && playCtx.qoe) playCtx.qoe.mani = performance.now() - playCtx.qoe.t0;
       if (ep.ted) { try { hls.subtitleTrack = -1; } catch (e) {} }
       vid.play().catch(() => {});
+      /* S6 解码能力探测：设备解不动/解不流畅的最高档直接封顶（异步、不阻塞起播；探测不到就跳过；手选档不干预；结果按编码签名缓存） */
+      if (DB.optFpsCap && !window.__qManual && navigator.mediaCapabilities && hls.levels && hls.levels.length > 1) {
+        (async () => {
+          try {
+            const myHls = hls;
+            for (let i = hls.levels.length - 1; i > 0; i--) {
+              const L = hls.levels[i];
+              const vc = (L.videoCodec || (L.codecs || '').split(',')[0] || '').trim();
+              if (!vc || !L.width || !L.height) return;
+              const sig = vc + '|' + L.width + 'x' + L.height + '|' + Math.round((L.bitrate || 0) / 100000);
+              if (!__mcCache.has(sig)) {
+                __mcCache.set(sig, navigator.mediaCapabilities.decodingInfo({ type: 'media-source', video: { contentType: 'video/mp4; codecs="' + vc + '"', width: L.width, height: L.height, bitrate: L.bitrate || 1000000, framerate: L.frameRate || 30 } }).then(r => !!(r && r.supported && r.smooth)).catch(() => true));
+              }
+              const okSmooth = await __mcCache.get(sig);
+              if (hls !== myHls) return;
+              if (!okSmooth) { mcCap = i - 1; applyCaps(); }
+              else break;
+            }
+          } catch (e) {}
+        })();
+      }
       const nxt = line.eps[epIdx + 1];
       if (nxt && nxt.url.includes('.m3u8')) warmNext(nxt.url);   // 下一集深度预热：清单+媒体清单+首分片
       else if (nxt && !isStreamUrl(nxt.url)) resolvePageUrl(nxt.url).catch(() => {});   // 下一集是网页地址：提前解析进缓存
@@ -2462,10 +3209,11 @@ async function playEpisode(lineIdx, epIdx, startPos) {
     let netRetry = 0;
     hls.on(Hls.Events.ERROR, (ev, data) => {
       if (!data || !data.fatal) return;
-      if (!playedOnce) { if (failover()) return; toast('播放出错，可试试换线路'); return; }
+      if (!playedOnce) { if (failover()) return; if (window.__tryShakaBackup && window.__tryShakaBackup()) return; toast('播放出错，可试试换线路'); return; }
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetry < 3) { netRetry++; try { hls.startLoad(); return; } catch (e) {} }
       if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { try { hls.recoverMediaError(); return; } catch (e) {} }
       if (failover()) return;
+      if (window.__tryShakaBackup && window.__tryShakaBackup()) return;
       toast('播放出错，可试试换线路');
     });
     /* 防卡看门狗（学主流播放器的 anti-freeze 做法）：缓冲快见底、且实测带宽撑不起当前档位时，
@@ -2492,8 +3240,8 @@ async function playEpisode(lineIdx, epIdx, startPos) {
   if (DB.playRate && DB.playRate !== 1) { vid.playbackRate = DB.playRate; const bs = $('#bSpeed'); if (bs) bs.textContent = '倍速 ' + DB.playRate + 'x'; }
   const updHist = () => {
     const key = api + '|' + vod.vod_id;
-    DB.hist = DB.hist.filter(h => h.key !== key);
-    DB.hist.unshift({ key, api, vodId: vod.vod_id, name: vod.vod_name, pic: vod.vod_pic, lineIdx, epIdx, epName: ep.name, pos: vid.currentTime || 0, ts: Date.now(), lk: isLockedItem(api) ? 1 : 0 });
+    DB.hist = DB.hist.filter(h => !(h.key === key && realmOf(h) === curRealm()));   // 只顶掉本区的同片记录，另一区的进度不动
+    DB.hist.unshift({ key, api, vodId: vod.vod_id, name: vod.vod_name, pic: vod.vod_pic, lineIdx, epIdx, epName: ep.name, pos: vid.currentTime || 0, ts: Date.now(), lk: isLockedItem(api) ? 1 : 0, realm: curRealm() });
     if (DB.hist.length > 60) DB.hist.length = 60;
     saveSoon();
   };
@@ -2503,11 +3251,17 @@ async function playEpisode(lineIdx, epIdx, startPos) {
   let seeking = false, npWarmed = false;
   vid.addEventListener('timeupdate', () => {
     if (!vid.duration) return;
-    /* 播到 70% 再深度预热一次下一集（刚开播那次预热可能已被缓存淘汰） */
-    if (!npWarmed && vid.currentTime / vid.duration > 0.7) {
-      npWarmed = true;
-      const nxt = line.eps[epIdx + 1];
-      if (nxt && nxt.url.includes('.m3u8')) warmNext(nxt.url);
+    /* 播到 80% 深度预热下一集（刚开播那次预热可能已被缓存淘汰）；
+       只在当前缓冲健康时预取——前方缓冲不足 8 秒说明当前集自己都吃紧，不抢带宽 */
+    if (!npWarmed && vid.currentTime / vid.duration > 0.8) {
+      let ahead = 0;
+      try { for (let i = 0; i < vid.buffered.length; i++) { if (vid.buffered.start(i) <= vid.currentTime && vid.currentTime <= vid.buffered.end(i)) { ahead = vid.buffered.end(i) - vid.currentTime; break; } } } catch (e) {}
+      if (ahead >= 8 || vid.readyState >= 3) {
+        npWarmed = true;
+        const nxt = line.eps[epIdx + 1];
+        if (nxt && nxt.url.includes('.m3u8')) warmNext(nxt.url);
+        else if (nxt && !isStreamUrl(nxt.url)) resolvePageUrl(nxt.url).catch(() => {});
+      }
     }
     /* 片尾 20 秒浮出「下一集」卡（主流平台的做法），点一下立即跳 */
     const un = $('#upNext');
@@ -2574,7 +3328,7 @@ async function playEpisode(lineIdx, epIdx, startPos) {
   window.__showMenu = showMenu;
   const speedItems = () => [0.5, 0.75, 1, 1.25, 1.5, 2, 3].map(r => ({ label: r + 'x', on: vid.playbackRate === r, fn: () => { vid.playbackRate = r; DB.playRate = r; save(); $('#bSpeed').textContent = '倍速 ' + r + 'x'; } }));
   const tierItems = () => {
-    if (!(hls && hls.levels && hls.levels.length)) return [{ label: '单档画质（源站只给一档）', fn: () => {} }];
+    if (!(hls && hls.levels && hls.levels.length > 1)) return [{ label: '单档画质（源站只给一档）', fn: () => {} }];
     const lv = hls.levels.map((l, i) => ({ i, h: l.height || 0 })).sort((a, b) => a.h - b.h);
     const pick = target => lv.reduce((best, x) => (Math.abs(x.h - target) < Math.abs(best.h - target) ? x : best), lv[0]);
     const tiers = [
@@ -2587,7 +3341,57 @@ async function playEpisode(lineIdx, epIdx, startPos) {
     return out;
   };
   const skipItems = () => [0, 15, 30, 45, 60, 90, 120].map(s => ({ label: s ? '跳过片头 ' + s + ' 秒' : '不跳过片头', on: (DB.skipIntro | 0) === s, fn: () => { DB.skipIntro = s; save(); toast(s ? '已设：每集自动跳过片头 ' + s + ' 秒' : '已关闭跳过片头'); } }));
-  const openSettings = () => showMenu([{ sep: '倍速' }, ...speedItems(), { sep: '清晰度' }, ...tierItems(), { sep: '片头' }, ...skipItems(), { sep: '离线' }, { label: '⬇ 下载本集（没网也能看）', fn: () => { const l = detailCtx.lines[lineIdx]; if (l) startDownload(api, vod, l, l.eps[epIdx], window.__dlFolderSel || ''); } }]);
+  const openSettings = () => {
+    const oldS = $('#psSheet'); if (oldS) oldS.remove();
+    const m = el('div'); m.id = 'psSheet';
+    const chip = (label, on, fn) => `<span class="mchip" data-ps="${esc(fn)}" style="cursor:pointer;${on ? 'background:var(--acc);color:#fff' : ''}">${esc(label)}</span>`;
+    const render = () => {
+      const tiers = (hls && hls.levels && hls.levels.length > 1) ? tierItems() : [{ label: '单档画质（源站只给一档）', fn: () => {} }];
+      m.innerHTML = `<div class="qback"></div><div class="qsheet">
+        <div class="qhead"><div class="qt" style="font-size:16px">播放设置</div><button class="ghost" id="psX" style="flex:none;padding:6px 12px">关闭</button></div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">亮度 <span id="psBriV">${Math.round(DB.pBright * 100)}%</span>（默认 100% 不加滤镜，调了才启用）</div>
+        <input type="range" id="psBri" min="30" max="150" step="5" value="${Math.round(DB.pBright * 100)}" style="width:100%">
+        <div style="margin:10px 0 4px;font-size:13px;color:var(--mut)">音量 <span id="psVolV">${Math.round(DB.pVolume * 100)}%</span></div>
+        <input type="range" id="psVol" min="0" max="100" step="5" value="${Math.round(DB.pVolume * 100)}" style="width:100%">
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">画面模式</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${[['contain', '适应'], ['cover', '铺满'], ['fill', '拉伸']].map(([v, t]) => chip(t, DB.pFit === v, 'fit:' + v)).join('')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">倍速</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${[0.5, 0.75, 1, 1.25, 1.5, 2].map(r => chip(r + 'x', vid.playbackRate === r, 'rate:' + r)).join('')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">清晰度</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${tiers.map((t, i) => chip(t.label, !!t.on, 'tier:' + i)).join('')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">跳过片头</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${[0, 15, 30, 45, 60, 90, 120].map(s => chip(s ? s + ' 秒' : '不跳过', (DB.skipIntro | 0) === s, 'skip:' + s)).join('')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">起播策略（下一集生效）</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${chip('高清优先', DB.abrMode === 'hd', 'abr:hd')}${chip('流畅优先', DB.abrMode === 'smooth', 'abr:smooth')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">缓冲档位（下一集生效）</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${chip('省流', DB.bufMode === 'save', 'buf:save')}${chip('均衡', DB.bufMode === 'bal', 'buf:bal')}${chip('流畅', DB.bufMode === 'smooth', 'buf:smooth')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">下一集预加载</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${chip('开', DB.preloadNext !== false, 'pre:1')}${chip('关', DB.preloadNext === false, 'pre:0')}</div>
+        <div style="margin:12px 0 4px;font-size:13px;color:var(--mut)">卡顿优化（下一集生效，点按开关）</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${chip('缺陷流修复', DB.optHoleFix, 'opt:hole')}${chip('卡顿惩罚期', DB.optPenalty, 'opt:pen')}${chip('分片并行', DB.optParLoader, 'opt:par')}${chip('分片换源', DB.optFragSwap, 'opt:swap')}${chip('水位自适应', DB.optAdaptBuf, 'opt:adapt')}${chip('掉帧封顶', DB.optFpsCap, 'opt:fps')}</div>
+        <div style="margin:14px 0 2px"><button class="ghost" id="psDl" style="width:100%">⬇ 下载本集（没网也能看）</button></div>
+      </div>`;
+      m.querySelector('.qback').onclick = () => m.remove();
+      m.querySelector('#psX').onclick = () => m.remove();
+      m.querySelector('#psBri').oninput = e => { DB.pBright = (+e.target.value) / 100; vid.style.filter = DB.pBright === 1 ? '' : 'brightness(' + DB.pBright + ')'; const v = m.querySelector('#psBriV'); if (v) v.textContent = e.target.value + '%'; saveSoon(); };
+      m.querySelector('#psVol').oninput = e => { DB.pVolume = (+e.target.value) / 100; vid.volume = DB.pVolume; const v = m.querySelector('#psVolV'); if (v) v.textContent = e.target.value + '%'; saveSoon(); };
+      m.querySelector('#psDl').onclick = () => { m.remove(); const l = detailCtx.lines[lineIdx]; if (l) startDownload(api, vod, l, l.eps[epIdx], window.__dlFolderSel || ''); };
+      m.querySelectorAll('[data-ps]').forEach(c => c.onclick = () => {
+        const [k, v] = c.dataset.ps.split(/:(.+)/);
+        if (k === 'fit') { DB.pFit = v; vid.style.objectFit = v; }
+        else if (k === 'rate') { const r = parseFloat(v); vid.playbackRate = r; DB.playRate = r; const bs = $('#bSpeed'); if (bs) bs.textContent = '倍速 ' + r + 'x'; }
+        else if (k === 'tier') { const t = tiers[+v]; if (t && t.fn) t.fn(); }
+        else if (k === 'skip') { const s = +v; DB.skipIntro = s; toast(s ? '已设：每集自动跳过片头 ' + s + ' 秒' : '已关闭跳过片头'); }
+        else if (k === 'abr') DB.abrMode = v;
+        else if (k === 'buf') DB.bufMode = v;
+        else if (k === 'pre') DB.preloadNext = v === '1';
+        else if (k === 'opt') { const m2 = { hole: 'optHoleFix', pen: 'optPenalty', par: 'optParLoader', swap: 'optFragSwap', adapt: 'optAdaptBuf', fps: 'optFpsCap' }; if (m2[v]) DB[m2[v]] = !DB[m2[v]]; }
+        save(); render();
+      });
+    };
+    render();
+    document.body.appendChild(m);
+  };
   $('#bSet').onclick = () => openSettings();
   $('#bSpeed').onclick = () => showMenu(speedItems());
   $('#bQuality').onclick = () => showMenu(tierItems());
@@ -2685,6 +3489,9 @@ function closePlayer() {
   window.__ab = null;
   window.__pokeCtl = null;
   if (window.__wdTimer) { clearInterval(window.__wdTimer); window.__wdTimer = null; }
+  if (window.__stallTimer) { clearInterval(window.__stallTimer); window.__stallTimer = null; }
+  if (window.__shakaCleanup) { window.__shakaCleanup(); window.__shakaCleanup = null; }
+  window.__tryShakaBackup = null;
   clearInterval(saveTimer);
   if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
   const w = $('#playerWrap'); if (w) w.remove();
